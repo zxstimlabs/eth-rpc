@@ -25,6 +25,7 @@ import { creditPayments } from "./credits";
 import { redisOp } from "./errors";
 import type { LeaseStore } from "./leases";
 import { count, logError } from "../log";
+import { int } from "../redis-reply";
 
 export type ScanMode = "asked" | "background";
 
@@ -126,8 +127,8 @@ export class CreditScanner {
     const day = new Date(now).toISOString().slice(0, 10); // UTC date
     const code = await redisOp(
       this.redis.connected,
-      () =>
-        this.redis.send("EVAL", [
+      async () =>
+        int(await this.redis.send("EVAL", [
           GATE_SCRIPT,
           "3",
           `${prefix}scan:last:${accountId}`,
@@ -139,7 +140,7 @@ export class CreditScanner {
           String(totalPerDay),
           String(DAY_MS - (now % DAY_MS) + 60_000),
           String(Math.max(askedGapMs, backgroundGapMs)),
-        ]),
+        ])),
       this.options.timeoutMs
     );
     return code === 0 ? "go" : code === 1 ? "recent" : "rationed";

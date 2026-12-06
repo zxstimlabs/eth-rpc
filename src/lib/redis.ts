@@ -44,7 +44,7 @@ export const redisHealthy = async (timeoutMs = 500): Promise<boolean> => {
   if (!redis.connected) return false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const reply = await Promise.race([
+    const reply: unknown = await Promise.race([
       redis.send("PING", []),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);

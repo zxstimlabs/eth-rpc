@@ -96,7 +96,7 @@ export const flushSummary = (now = Date.now()) => {
   if (counts.size > 0) {
     write("summary", {
       windowSec: Math.round((now - windowStart) / 1000),
-      counts: Object.fromEntries([...counts].sort(([a], [b]) => a.localeCompare(b))),
+      counts: Object.fromEntries([...counts].toSorted(([a], [b]) => a.localeCompare(b))),
     });
   }
   counts.clear();
@@ -118,7 +118,7 @@ const isOperational = (error: unknown) =>
 
 const codeOf = (error: object): string | undefined => {
   for (const key of ["code", "errno"] as const) {
-    const value = (error as Record<string, unknown>)[key];
+    const value: unknown = key in error ? Reflect.get(error, key) : undefined;
     const text = typeof value === "number" ? String(value) : value;
     if (typeof text === "string" && /^[A-Z0-9_]{2,40}$/.test(text)) return text;
   }

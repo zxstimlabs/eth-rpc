@@ -36,6 +36,7 @@ import {
   redisOp,
 } from "./errors";
 import { logError } from "../log";
+import { intPair, str, strOrNull, strs } from "../redis-reply";
 
 /**
  * lease ≥ n → {lease after, balance snapshot}. Otherwise {-1} (refill), or
@@ -141,16 +142,18 @@ export class LeaseStore {
   async spend(accountId: string, n: number): Promise<SpendResult> {
     const deadline = Date.now() + this.options.refillWaitMs;
     for (;;) {
-      const [left, snapshot] = (await this.r(() =>
-        this.redis.send("EVAL", [
-          SPEND_SCRIPT,
-          "3",
-          this.key("lease", accountId),
-          this.key("snap", accountId),
-          this.key("empty", accountId),
-          String(n),
-        ])
-      )) as [number, number];
+      const [left, snapshot] = await this.r(async () =>
+        intPair(
+          await this.redis.send("EVAL", [
+            SPEND_SCRIPT,
+            "3",
+            this.key("lease", accountId),
+            this.key("snap", accountId),
+            this.key("empty", accountId),
+            String(n),
+          ])
+        )
+      );
 
       if (left >= 0) {
         if (left < this.options.lowWater && snapshot > 0) {
@@ -262,17 +265,19 @@ export class LeaseStore {
    * Run periodically (src/index.ts). Returns how many leases it returned.
    */
   async returnIdle(now = Date.now(), limit = 100): Promise<number> {
-    const idle = (await this.r(() =>
-      this.redis.send("ZRANGE", [
-        this.leasedAtKey,
-        "-inf",
-        String(now - this.options.idleReturnMs),
-        "BYSCORE",
-        "LIMIT",
-        "0",
-        String(limit),
-      ])
-    )) as string[];
+    const idle = await this.r(async () =>
+      strs(
+        await this.redis.send("ZRANGE", [
+          this.leasedAtKey,
+          "-inf",
+          String(now - this.options.idleReturnMs),
+          "BYSCORE",
+          "LIMIT",
+          "0",
+          String(limit),
+        ])
+      )
+    );
 
     let returned = 0;
     for (const accountId of idle) {
@@ -360,21 +365,23 @@ export class LeaseStore {
   }
 
   private async currentEpoch(): Promise<string> {
-    return (await this.r(() =>
-      this.redis.send("EVAL", [EPOCH_SCRIPT, "1", this.epochKey, crypto.randomUUID()])
-    )) as string;
+    return this.r(async () =>
+      str(await this.redis.send("EVAL", [EPOCH_SCRIPT, "1", this.epochKey, crypto.randomUUID()]))
+    );
   }
 
   private async lock(accountId: string): Promise<string | null> {
     const token = crypto.randomUUID();
-    const ok = await this.r(() =>
-      this.redis.send("SET", [
-        this.key("lock", accountId),
-        token,
-        "NX",
-        "PX",
-        String(this.options.lockTtlMs),
-      ])
+    const ok = await this.r(async () =>
+      strOrNull(
+        await this.redis.send("SET", [
+          this.key("lock", accountId),
+          token,
+          "NX",
+          "PX",
+          String(this.options.lockTtlMs),
+        ])
+      )
     );
     return ok === "OK" ? token : null;
   }

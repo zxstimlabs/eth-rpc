@@ -20,6 +20,7 @@
 
 import type { RedisClient } from "bun";
 import type { Context, Options } from "elysia-rate-limit";
+import { intPair, scanPage } from "./redis-reply";
 
 export class RateLimiterUnavailableError extends Error {
   constructor() {
@@ -106,23 +107,23 @@ export class RedisRateLimitContext implements Context {
     private readonly options: RedisRateLimitOptions
   ) {}
 
-  init(options: Omit<Options, "context">): void {
+  /** The plugin passes all its options; only `duration` matters here. */
+  init(options: Pick<Options, "duration">): void {
     this.duration = options.duration;
   }
 
   async increment(key: string): Promise<{ count: number; nextReset: Date }> {
-    const [count, ttl] = (await this.run(() =>
-      this.client.send("EVAL", [
-        INCREMENT_SCRIPT,
-        "1",
-        this.options.prefix + key,
-        String(this.duration),
-      ])
-    )) as [number, number];
-    return {
-      count: Number(count),
-      nextReset: new Date(Date.now() + Number(ttl)),
-    };
+    const [count, ttl] = await this.run(async () =>
+      intPair(
+        await this.client.send("EVAL", [
+          INCREMENT_SCRIPT,
+          "1",
+          this.options.prefix + key,
+          String(this.duration),
+        ])
+      )
+    );
+    return { count, nextReset: new Date(Date.now() + ttl) };
   }
 
   async decrement(key: string): Promise<void> {
@@ -139,16 +140,12 @@ export class RedisRateLimitContext implements Context {
     }
     let cursor = "0";
     do {
-      const [next, keys] = (await this.run(() =>
-        this.client.send("SCAN", [
-          cursor,
-          "MATCH",
-          `${this.options.prefix}*`,
-          "COUNT",
-          "200",
-        ])
-      )) as [string, string[]];
-      cursor = String(next);
+      const [next, keys] = await this.run(async () =>
+        scanPage(
+          await this.client.send("SCAN", [cursor, "MATCH", `${this.options.prefix}*`, "COUNT", "200"])
+        )
+      );
+      cursor = next;
       if (keys.length > 0) {
         await this.run(() => this.client.send("DEL", keys));
       }

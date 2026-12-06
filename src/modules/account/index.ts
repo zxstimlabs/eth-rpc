@@ -26,7 +26,9 @@ import { BillingUnavailableError } from "../../lib/billing";
 import { normalizeHex32, parseHex32 } from "../../lib/keccak";
 import { billingConfig } from "../../config/billing";
 import { count } from "../../lib/log";
-import { AccountService, credential } from "./service";
+import type { RegisterOutcome } from "../../lib/billing/accounts";
+import * as AccountService from "./service";
+import { credential } from "./service";
 
 const TRUST_PROXY = process.env.TRUST_PROXY === "1";
 
@@ -37,6 +39,18 @@ const clientKey = (request: Request, server: Parameters<typeof clientIp>[1]) => 
 };
 
 const hex32 = t.String({ pattern: "^(0x|0X)?[0-9a-fA-F]{64}$" });
+
+/** What key registration answers for each outcome. */
+const REGISTER_REPLIES: Record<
+  RegisterOutcome,
+  { status: number; body: { status: string } | { error: string } }
+> = {
+  created: { status: 201, body: { status: "created" } },
+  exists: { status: 200, body: { status: "exists" } },
+  revoked: { status: 409, body: { error: "key was revoked; derive a new one" } },
+  conflict: { status: 409, body: { error: "key belongs to another account" } },
+  limit: { status: 409, body: { error: `at most ${billingConfig.keys.maxPerAccount} active keys per account` } },
+};
 
 /** Exported so tests can reset windows. */
 export const accountRateLimitStore = new RedisRateLimitContext(redis, {
@@ -64,6 +78,7 @@ export const account = new Elysia({ prefix: "/v1" })
       set.headers["retry-after"] = String(billingConfig.unavailableRetryAfterSec);
       return { error: "temporarily unavailable" };
     }
+    return undefined; // anything else: Elysia's defaults or the app-wide handler (src/index.ts)
   })
   .post(
     "/account/keys",
@@ -80,23 +95,9 @@ export const account = new Elysia({ prefix: "/v1" })
         set.status = 400;
         return { error: "key must be 32 bytes of hex" };
       }
-      const outcome = await AccountService.registerKey(secret, key);
-      switch (outcome) {
-        case "created":
-          set.status = 201;
-          return { status: "created" };
-        case "exists":
-          return { status: "exists" };
-        case "revoked":
-          set.status = 409;
-          return { error: "key was revoked; derive a new one" };
-        case "conflict":
-          set.status = 409;
-          return { error: "key belongs to another account" };
-        case "limit":
-          set.status = 409;
-          return { error: `at most ${billingConfig.keys.maxPerAccount} active keys per account` };
-      }
+      const { status, body: reply } = REGISTER_REPLIES[await AccountService.registerKey(secret, key)];
+      set.status = status;
+      return reply;
     },
     { body: t.Object({ key: hex32 }) }
   )

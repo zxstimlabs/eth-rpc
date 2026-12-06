@@ -20,6 +20,7 @@
 
 import type { RedisClient } from "bun";
 import { RedisRateLimitContext, runFailClosed } from "./redis-rate-limit";
+import { intPair } from "./redis-reply";
 
 export type FreeLimit = "minute" | "day" | "total";
 
@@ -79,12 +80,12 @@ export class FreeQuota {
     const { prefix, perMinute, perDay, totalPerDay, minuteMs } = this.options;
     const day = new Date(now).toISOString().slice(0, 10); // UTC date
     const msToMidnight = DAY_MS - (now % DAY_MS);
-    const [code, minuteTtl] = (await runFailClosed(
+    const [code, minuteTtl] = await runFailClosed(
       this.client,
       this.options.timeoutMs,
       this.reconnect,
-      () =>
-        this.client.send("EVAL", [
+      async () =>
+        intPair(await this.client.send("EVAL", [
           TAKE_SCRIPT,
           "3",
           `${prefix}min:${client}`,
@@ -98,12 +99,12 @@ export class FreeQuota {
           // A day key is dead after midnight (the date is in its name);
           // this just clears it away.
           String(msToMidnight + 60_000),
-        ])
-    )) as [number, number];
+        ]))
+    );
 
-    const limit = LIMITS[Number(code)];
+    const limit = LIMITS[code];
     if (!limit) return { ok: true };
-    const retryMs = limit === "minute" ? (Number(minuteTtl) > 0 ? Number(minuteTtl) : minuteMs) : msToMidnight;
+    const retryMs = limit === "minute" ? (minuteTtl > 0 ? minuteTtl : minuteMs) : msToMidnight;
     return { ok: false, limit, retryAfterSec: Math.max(1, Math.ceil(retryMs / 1000)) };
   }
 

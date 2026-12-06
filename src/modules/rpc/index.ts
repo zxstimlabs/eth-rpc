@@ -49,7 +49,7 @@ import { keyHashOf, parseHex32 } from "../../lib/keccak";
 import { upstreamFor } from "../../lib/upstreams";
 import { billingConfig } from "../../config/billing";
 import { rpcConfig } from "../../config/rpc";
-import { RpcService } from "./service";
+import * as RpcService from "./service";
 
 // --- Configuration ---------------------------------------------------------
 
@@ -194,6 +194,7 @@ export const rpc = new Elysia({ prefix: "/rpc" })
       set.headers["retry-after"] = String(rpcConfig.rateLimit.unavailableRetryAfterSec);
       return "rate limiter unavailable";
     }
+    return undefined; // anything else: the app-wide handler (src/index.ts)
   })
   // Final paths are `/rpc/{chain}` (prefix + route). `.all()` so that other
   // methods get a JSON-RPC 405 rather than a bare 404.
@@ -286,6 +287,7 @@ export const rpcKeyed = new Elysia({ prefix: "/rpc" })
         error: { code: -32002, message: "out of credits" },
       });
     }
+    return undefined; // anything else: the app-wide handler (src/index.ts)
   })
   .all("/:chain/:key", async ({ params, request }) => {
     const upstream = upstreamFor(params.chain);

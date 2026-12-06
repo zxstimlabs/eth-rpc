@@ -235,9 +235,10 @@ export class ChainPayments implements PaymentSource {
         signal: AbortSignal.timeout(this.options.timeoutMs),
       });
       if (!response.ok) throw new BillingUnavailableError();
-      const body = (await response.json()) as { result?: unknown };
-      if (typeof body.result !== "string") throw new BillingUnavailableError();
-      return body.result;
+      const body: unknown = await response.json();
+      const result = typeof body === "object" && body !== null && "result" in body ? body.result : undefined;
+      if (typeof result !== "string") throw new BillingUnavailableError();
+      return result;
     } catch {
       throw new BillingUnavailableError();
     }
