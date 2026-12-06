@@ -8,12 +8,20 @@ A privacy-preserving [Elysia](https://elysiajs.com) / [Bun](https://bun.sh) JSON
 
 > Billing status: accounts, keys, scans and the lease engine are built. There is no claim call: the server finds an account's payments in the RpcPay contracts (zxstimlabs/rpc-pay-contracts) itself, on the three testnets; mainnet contracts aren't deployed yet, so production credits nothing.
 
+## Guardrails
+
+- Run `bun run lint` before saying you're done (a Stop hook runs it too; an edit hook lints each file you touch).
+- Lint errors are instructions: fix the root cause. Never add `oxlint-disable`/`eslint-disable` comments or loosen `.oxlintrc.json`/`tsconfig.json` without asking.
+- When the user corrects the same mistake twice, ask them to run `/correct` (pstack; only the user can start it) to turn it into a check: architecture > types > lint rule in `tools/lint/agent-rules.js` whose message names the fix > test > docs.
+
 ## Commands
 
 ```bash
 bun install                              # install deps
 bun run dev                              # watch-reload dev server on :8000
 bun run test                             # full test suite
+bun run lint                             # oxlint --type-aware --type-check (~0.5 s); lint:fix applies safe fixes
+bun run test:lint-rules                  # RuleTester suites for tools/lint/agent-rules.js (Node 22+: RuleTester refuses Bun)
 bun run build                            # compile to a standalone binary (./build/zxstim-rpc)
 bun run db:generate                      # schema change → new SQL migration in ./drizzle (commit it)
 ```
@@ -34,7 +42,7 @@ Copy `.env.example` → `.env.local` and fill in all keys. Env vars are read **o
 
 Every feature lives in `src/modules/<feature>/` (currently `rpc` and `account`):
 - **`index.ts` (controller)** — an Elysia instance owning a route prefix. Mounts `cors` + `rateLimit`, validates input, and delegates to the service. Route handlers are thin.
-- **`service.ts` (service)** — an `abstract class` of `static` methods with **no Elysia dependency**, so business logic is unit-testable without an HTTP server.
+- **`service.ts` (service)** — plain exported functions with **no Elysia dependency** (enforced by `no-restricted-imports`), so business logic is unit-testable without an HTTP server. Controllers import it as a namespace: `import * as RpcService from "./service"`.
 
 `src/index.ts` mounts each module with `.use(...)`. **Adding a feature = new folder under `modules/` + one `.use()` call.**
 
@@ -85,5 +93,7 @@ Copy `src/modules/rpc/index.ts` when adding a module:
 
 ## Conventions
 
-- TypeScript `strict` is on; no path aliases configured — use relative imports.
+- TypeScript `strict` is on, plus `noUncheckedIndexedAccess`, `noImplicitOverride` and `noFallthroughCasesInSwitch`; `moduleResolution: "bundler"` (TypeScript 7, which type-aware Oxlint uses, removed `node`). ESM package (`"type": "module"`). No path aliases — use relative imports.
+- Layers are enforced by lint: `src/config` imports nothing local, `src/db` nothing from `lib`/`modules`, `src/lib` nothing from `modules`, and modules don't import each other.
+- Untyped data (Redis replies, JSON) is decoded, not cast: `src/lib/redis-reply.ts` in app code, `src/test/fakes.ts` in tests (fetch mocks via `mockFetch`, stubs via `spyOn`). For rejections use `await expectRejection(promise, ErrorClass)` from `src/test/expect.ts`.
 - `bunfig.toml` sets `minimumReleaseAge` (7 days) on installs, so brand-new package versions won't resolve immediately, and `exact = true`, so `bun add` saves pinned versions (no `^`/`~`).

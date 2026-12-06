@@ -31,6 +31,9 @@ Every variable in `.env.example` is required — the server reads them once at l
 | --------------------- | ------------------------------------------------------------------- |
 | `bun run dev`         | Start the dev server on `:8000` with file-watch reload.             |
 | `bun run test`        | Run the Bun test suite (`src/test/**/*.test.ts`).                   |
+| `bun run lint`        | Oxlint, type-aware, with TypeScript errors (`--type-check`). ~0.5 s. |
+| `bun run lint:fix`    | Apply Oxlint's safe fixes.                                          |
+| `bun run test:lint-rules` | Test our own lint rules (Node 22+; RuleTester refuses Bun).     |
 | `bun run build`       | Compile a standalone binary to `./build/zxstim-rpc`.                |
 | `bun run db:generate` | Generate a SQL migration in `./drizzle` from `src/db/schema.ts`.    |
 
@@ -61,8 +64,11 @@ src/
 ├── modules/
 │   ├── rpc/              # JSON-RPC proxy: keyless and billed routes (controller + service)
 │   └── account/          # /v1 key registration, balance (controller + service)
-└── test/
+└── test/                 # bun:test suites; expect.ts (expectRejection) and fakes.ts (typed mocks/decoders)
 drizzle/                  # Generated SQL migrations (committed), applied at startup
+tools/lint/               # agent-rules.js: our own Oxlint rules (agent/*), with RuleTester tests
+.oxlintrc.json            # Oxlint config: type-aware, correctness + suspicious as errors, layer boundaries
+.claude/                  # Claude Code hooks: lint each edited file, full lint before stopping
 ```
 
 ### Architecture
@@ -259,5 +265,9 @@ docker compose -f deploy/compose.test.yaml down
 - `payments-chain.test.ts` — scanning RpcPay `paymentsBatch` over JSON-RPC (gap limit, confirmation by age, decoding, failing chains) and Chainlink ETH/USD at a past time (round search, stalled feeds, phase starts).
 - `log.test.ts` — the operational log: error messages never written, codes and labels filtered, once-per-window errors, hourly counts, the bare 500.
 - `keccak-calls.test.ts` — Ethereum keccak vectors (view key, memos, sealing; shared with the smoke test and the contract repo) and call counting.
+
+## Linting
+
+[Oxlint](https://oxc.rs) with type-aware rules (`.oxlintrc.json`): the `correctness` and `suspicious` categories plus the unsafe-`any`, promise and exhaustiveness rules are errors, and nothing is a warning. Import boundaries between `src/config`, `src/db`, `src/lib` and the modules are lint errors whose messages name the fix. Our own rules live in `tools/lint/agent-rules.js` (rules are added only for mistakes that actually happened twice). CI runs `bun run lint` and `bun run test:lint-rules`; Claude Code's hooks (`.claude/settings.json`) lint every file it edits and run the full lint before it finishes.
 
 Tests need a disposable Redis (`REDIS_URL`) and Postgres (`DATABASE_URL`): they reset counters, pause Redis writes and write accounts. No test hits a real upstream, but all six `*_RPC_URL` must be set; give them distinct values or the routing test can't catch a route pointing at the wrong chain.
