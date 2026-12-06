@@ -50,6 +50,13 @@ export const rpcConfig = {
     maxBatch: 100,
     /** Methods refused (expensive upstream, not needed by wallets or dapps). */
     blockedMethodPrefixes: ["debug_", "trace_"],
+    /**
+     * Most blocks an eth_getLogs or eth_newFilter filter may span (fromBlock
+     * to toBlock, inclusive). Matches the upstream: Alchemy Free answers wider
+     * ranges with a 400, which would still be charged or counted, so they're
+     * refused here first, for free. Raise it with the upstream plan.
+     */
+    maxLogsBlockRange: 10,
   },
 
   /**

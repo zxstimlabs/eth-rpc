@@ -85,6 +85,10 @@ check "$(( $(free_total) - before ))" 3 "the batch counted 3 calls"
 fh=$(curl -s -m 20 -o /dev/null -D - -H 'content-type: application/json' -H 'x-real-ip: 203.0.113.4' -d "$batch" "$base/rpc/sepolia" | tr -d '\r')
 check "$(printf '%s' "$fh" | awk -F': ' 'tolower($1)=="x-free-remaining"{print $2}')/$(printf '%s' "$fh" | awk -F': ' 'tolower($1)=="x-free-limit"{print $2}')" "9997/10000" "a fresh client's batch of 3: X-Free-Remaining/X-Free-Limit"
 check "$(keyless 203.0.113.3 '{"jsonrpc":"2.0","id":1,"method":"debug_traceTransaction","params":["0x00"]}')" 400 "debug_* refused on the keyless route"
+before=$(free_total)
+check "$(keyless 203.0.113.3 '{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x100","toBlock":"0x10a"}]}')" 400 "eth_getLogs over 10 blocks refused before it's forwarded"
+check "$(keyless 203.0.113.3 '{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x100","toBlock":"0x109"}]}')" 200 "eth_getLogs over exactly 10 blocks (inclusive) forwarded"
+check "$(( $(free_total) - before ))" 1 "only the forwarded eth_getLogs counted"
 check "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'x-real-ip: 203.0.113.3' "$base/rpc/sepolia")" 405 "GET /rpc/sepolia refused (JSON-RPC is POST)"
 n=0 day_ok=1
 for k in $(compose exec -T redis redis-cli --scan --pattern 'zxstim-rpc:free:day:*'); do

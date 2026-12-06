@@ -320,6 +320,10 @@ describe("rate limiting (Redis-backed)", () => {
 const batchOf = (n: number, method = "eth_blockNumber") =>
   JSON.stringify(Array.from({ length: n }, (_, id) => ({ jsonrpc: "2.0", id, method, params: [] })));
 
+/** One eth_getLogs call over fromBlock..toBlock. */
+const getLogs = (fromBlock: string, toBlock: string) =>
+  JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_getLogs", params: [{ fromBlock, toBlock }] });
+
 /** Send `body` to /rpc/ethereum (GET sends none). */
 const send = (body: string, headers: Record<string, string> = {}, method = "POST") =>
   rpc.handle(
@@ -388,6 +392,7 @@ describe("free allowance (keyless)", () => {
       ["batch too large", await send(batchOf(maxBatch + 1)), 400, -32600],
       ["debug_*", await send(batchOf(1, "debug_traceTransaction")), 400, -32601],
       ["trace_* inside a batch", await send(`[${CALL},${batchOf(1, "trace_block").slice(1, -1)}]`), 400, -32601],
+      ["eth_getLogs over 10 blocks", await send(getLogs("0x100", "0x10a")), 400, -32600],
     ];
     for (const [name, res, status, code] of cases) {
       expect([name, res.status, (await rpcErrorOf(res)).code]).toEqual([name, status, code]);
@@ -398,6 +403,13 @@ describe("free allowance (keyless)", () => {
     // Nothing above was spent: the whole minute is still there.
     expect((await send(batchOf(maxBatch))).status).toBe(200);
     expect((await send(batchOf(maxBatch))).status).toBe(200);
+  });
+
+  test("eth_getLogs within 10 blocks (inclusive) is forwarded", async () => {
+    const res = await send(getLogs("0x100", "0x109"));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-free-remaining")).toBe(String(rpcConfig.free.perDay - 1));
+    expect(upstreamCalls).toBe(1);
   });
 
   test("daily allowance and daily total: 429 with when to retry, CORS kept, not proxied", async () => {

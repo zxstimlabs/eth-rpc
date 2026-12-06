@@ -145,6 +145,8 @@ describe("POST /rpc/{chain}/{key}", () => {
     const { key, accountId } = await paidKey(10);
     expect((await post(`/rpc/ethereum/${key}`, "{not json")).status).toBe(400);
     expect((await post(`/rpc/ethereum/${key}`, call("debug_traceTransaction"))).status).toBe(400);
+    const wideLogs = { ...call("eth_getLogs"), params: [{ fromBlock: "0x100", toBlock: "0x10a" }] };
+    expect((await post(`/rpc/ethereum/${key}`, wideLogs)).status).toBe(400);
     const tooBig = Array.from({ length: 101 }, (_, i) => call("eth_chainId", i));
     expect((await post(`/rpc/ethereum/${key}`, tooBig)).status).toBe(400);
     expect(upstream.calls).toBe(0);

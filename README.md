@@ -117,11 +117,13 @@ The daily total exists because every route and environment shares the upstream's
 | Response | When |
 |---|---|
 | upstream's response + `X-Free-Remaining` | counted against the allowance |
-| `400` | not JSON-RPC, a batch over 100 calls, or a blocked method (`debug_*`, `trace_*`) — nothing counted or forwarded |
+| `400` | not JSON-RPC, a batch over 100 calls, a blocked method (`debug_*`, `trace_*`), or an `eth_getLogs`/`eth_newFilter` range over 10 blocks — nothing counted or forwarded |
 | `405` | not a POST |
 | `429` + `Retry-After` + `X-Free-Remaining` | the minute, the day's allowance or the day's total is used up (JSON-RPC error `-32005`); a request that doesn't fit is refused whole |
 | `502` + `X-Free-Remaining` | upstream unreachable (the calls were still counted) |
 | `503` + `Retry-After` | Redis unavailable — fails closed, nothing proxied |
+
+Log ranges follow the upstream's free plan: an `eth_getLogs` or `eth_newFilter` filter spans at most 10 blocks, inclusive (`fromBlock` N to `toBlock` N + 9; `blockHash` is one block). Wider fixed ranges are refused here, so they cost nothing; a range from a block number up to a moving tag like `latest` depends on the chain's current block, so the upstream judges it (and its 400 is counted or charged like any answer). Both routes apply the same rule.
 
 **What's left, on every answer:** once the allowance has been checked (the upstream's response of any status, a 502, a 429 from the allowance), the response carries `X-Free-Remaining`, the exact calls this client (IP, or IPv6 /64) has left today after this request, and `X-Free-Limit`, the daily allowance (10,000). Both are CORS-exposed, so a wallet can show "8,766 of 10,000 free calls left today" without an extra request. A count kept in the wallet can't be right, since everyone on the same IP shares the bucket. The shared daily total is never reported. Responses refused before the allowance is checked (400, 404, 405, the per-request limit's 429, 503) don't carry them.
 
@@ -137,7 +139,7 @@ Same proxy, same privacy, but each JSON-RPC call costs 1 credit (a batch of N co
 |---|---|
 | upstream's response + `X-Credits-Remaining` | charged; JSON-RPC errors such as `execution reverted` count (the upstream did the work) |
 | upstream 5xx / 429, or 502 | upstream failed → **refunded** |
-| `400` | not JSON-RPC, a batch over 100 calls, or a blocked method (`debug_*`, `trace_*`) — not charged |
+| `400` | not JSON-RPC, a batch over 100 calls, a blocked method (`debug_*`, `trace_*`), or an `eth_getLogs`/`eth_newFilter` range over 10 blocks — not charged |
 | `401` / `402` | unknown or revoked key / out of credits, after looking on-chain for new payments (JSON-RPC error body) |
 | `503` + `Retry-After` | Redis or Postgres unavailable, or out of credits while a chain couldn't be read — fails closed, nothing proxied |
 
@@ -189,7 +191,7 @@ Only hashing and XOR, no public-key cryptography, so nothing here is weakened by
 - Leases idle for 5 minutes go back to Postgres. Crediting only touches Postgres; the next refill picks it up — there's no cache to invalidate.
 - **Redis keeps nothing on disk.** If it restarts, the leases are gone; a random `epoch` key changes, and each account's next refill sees its `leased` belongs to a dead epoch and **refunds all of it**. The customer loses nothing; we give away at most one lease ($0.10) per active account.
 
-**Not built yet:** the wallet side. Open: Postgres backups (encrypted, off the box), an `eth_getLogs` block-range cap.
+**Not built yet:** the wallet side. Open: Postgres backups (encrypted, off the box).
 
 ## Rate limiting
 

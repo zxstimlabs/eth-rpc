@@ -84,9 +84,12 @@ describe("keccak", () => {
 
 /** One JSON-RPC call object. */
 const call = (method: string) => ({ jsonrpc: "2.0", id: 1, method, params: [] });
+/** One call taking a log filter. */
+const filter = (method: string, f: unknown) => JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: [f] });
+const getLogs = (f: unknown) => filter("eth_getLogs", f);
 
 describe("countCalls", () => {
-  const opts = { maxBatch: 3, blockedMethodPrefixes: ["debug_", "trace_"] };
+  const opts = { maxBatch: 3, blockedMethodPrefixes: ["debug_", "trace_"], maxLogsBlockRange: 10 };
 
   test("one call → 1; a batch of N → N", () => {
     expect(countCalls(JSON.stringify(call("eth_chainId")), opts)).toEqual({ ok: true, calls: 1 });
@@ -108,5 +111,45 @@ describe("countCalls", () => {
     const result = countCalls(body, opts);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.code).toBe(code);
+  });
+
+  // Alchemy Free's rule, measured: fromBlock N to N + 9 passes, N to N + 10 is a 400.
+  describe("log filters span at most maxLogsBlockRange blocks", () => {
+    test.each([
+      ["10 blocks, inclusive", { fromBlock: "0x100", toBlock: "0x109" }],
+      ["one block", { fromBlock: "0x100", toBlock: "0x100" }],
+      ["earliest to block 9", { fromBlock: "earliest", toBlock: "0x9" }],
+      ["toBlock below fromBlock (an empty result)", { fromBlock: "0x200", toBlock: "0x100" }],
+      ["no range (latest)", { address: "0xa429f17a2402cec6cbbec9253f0a636e2b09bac2" }],
+      ["moving tags", { fromBlock: "safe", toBlock: "latest" }],
+      ["a fixed block to latest (depends on the chain's head: the upstream decides)", { fromBlock: "0x100", toBlock: "latest" }],
+      ["a fixed block, no toBlock", { fromBlock: "0x100" }],
+      ["blockHash", { blockHash: `0x${"ab".repeat(32)}` }],
+      ["malformed bounds (the upstream answers)", { fromBlock: 5, toBlock: "0xzz" }],
+      ["no params", undefined],
+    ])("forwards %s", (_name, f) => {
+      expect(countCalls(getLogs(f), opts)).toEqual({ ok: true, calls: 1 });
+    });
+
+    test.each([
+      ["11 blocks, inclusive", getLogs({ fromBlock: "0x100", toBlock: "0x10a" })],
+      ["a huge range", getLogs({ fromBlock: "0x0", toBlock: "0xffffffffffffffff" })],
+      ["earliest to block 10", getLogs({ fromBlock: "earliest", toBlock: "0xa" })],
+      ["earliest to latest (the whole chain)", getLogs({ fromBlock: "earliest", toBlock: "latest" })],
+      ["earliest, no toBlock", getLogs({ fromBlock: "earliest" })],
+      ["eth_newFilter (the upstream caps it the same way)", filter("eth_newFilter", { fromBlock: "0x1", toBlock: "0x100" })],
+      ["a wide filter inside a batch", `[${getLogs({ fromBlock: "0x1", toBlock: "0x2" })},${getLogs({ fromBlock: "0x1", toBlock: "0x20" })}]`],
+    ])("rejects %s", (_name, body) => {
+      const result = countCalls(body, opts);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.code).toBe(-32600);
+        expect(result.message).toContain("at most 10 blocks per request");
+      }
+    });
+
+    test("other methods' params aren't read as filters", () => {
+      expect(countCalls(filter("eth_call", { fromBlock: "0x1", toBlock: "0x100" }), opts)).toEqual({ ok: true, calls: 1 });
+    });
   });
 });
