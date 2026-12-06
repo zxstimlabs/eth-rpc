@@ -26,13 +26,16 @@ export const hashClientIp = (ip: string): string =>
 const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
 const HEXTET = /^[0-9a-f]{1,4}$/;
 
+/** One side of an IPv6 "::" split into its groups ("" → none). */
+const hextets = (part: string) => (part === "" ? [] : part.split(":"));
+
 /**
  * The 8 16-bit groups of an IPv6 address (`::` and a dotted IPv4 tail
  * expanded), or null if it isn't one.
  */
 const ipv6Groups = (address: string): number[] | null => {
   let text = address;
-  let v4: number[] | undefined;
+  let v4: [number, number] | undefined;
   const lastColon = text.lastIndexOf(":");
   const tail = text.slice(lastColon + 1);
   if (tail.includes(".")) {
@@ -43,9 +46,8 @@ const ipv6Groups = (address: string): number[] | null => {
   }
   const halves = text.split("::");
   if (halves.length > 2) return null;
-  const split = (part: string) => (part === "" ? [] : part.split(":"));
-  const left = split(halves[0]!);
-  const right = halves.length === 2 ? split(halves[1]!) : [];
+  const left = hextets(halves[0]!);
+  const right = halves.length === 2 ? hextets(halves[1]!) : [];
   const missing = 8 - left.length - right.length;
   if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
   const all = [...left, ...Array<string>(halves.length === 2 ? missing : 0).fill("0"), ...right];
@@ -78,6 +80,9 @@ export const ipBucket = (ip: string): string => {
 
 type AppServer = Elysia["server"];
 
+/** All `clientIp` needs from the server: the TCP peer of a request. */
+type PeerLookup = { requestIP(request: Request): { address: string } | null };
+
 /**
  * The client's IP, or undefined if it can't be determined.
  *
@@ -92,7 +97,7 @@ type AppServer = Elysia["server"];
  */
 export const clientIp = (
   request: Request,
-  server: AppServer | null | undefined,
+  server: PeerLookup | null | undefined,
   trustProxy: boolean
 ): string | undefined => {
   if (trustProxy) {
