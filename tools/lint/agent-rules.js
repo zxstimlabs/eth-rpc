@@ -86,6 +86,26 @@ const rules = {
     },
   },
 
+  // Happened twice: console.error/console.log calls written into app code and
+  // later removed (65eb1ce, 82a8b0f), and the rate-limit plugin's own
+  // console.warn worked around (c1741b9). The app's only log is the
+  // privacy-safe one in src/lib/log.ts.
+  "no-console": {
+    create(context) {
+      return {
+        MemberExpression(node) {
+          if (node.object.type === "Identifier" && node.object.name === "console") {
+            context.report({
+              node,
+              message:
+                "Don't log with console.*: it bypasses the privacy filters. Use logError(where, error) or count(metric, label) from src/lib/log.ts (no IPs, keys, ids, URLs or messages).",
+            });
+          }
+        },
+      };
+    },
+  },
+
   // Template (copy, rename, uncomment, then add its RuleTester suite):
   //
   // "no-fetch-in-services": {

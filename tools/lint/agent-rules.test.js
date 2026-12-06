@@ -27,6 +27,9 @@ const ruleTester = new RuleTester({ languageOptions: { parserOptions: { lang: "t
 const REJECTS =
   "Don't use expect(...).rejects: bun-types types it as synchronous, so a missing await goes unnoticed. Use await expectRejection(promise, ErrorClass) from src/test/expect.ts.";
 
+const NO_CONSOLE =
+  "Don't log with console.*: it bypasses the privacy filters. Use logError(where, error) or count(metric, label) from src/lib/log.ts (no IPs, keys, ids, URLs or messages).";
+
 const BARE_RATE_LIMIT =
   "Don't build rate limiters with elysia-rate-limit directly: a bare rateLimit() put every client in one bucket (twice). Use clientRateLimit() from src/lib/rate-limit.ts.";
 
@@ -79,6 +82,19 @@ const suites = {
         filename: "/repo/src/lib/other.ts",
         errors: [{ message: BARE_RATE_LIMIT }],
       },
+    ],
+  },
+  "no-console": {
+    valid: [
+      'logError("rpc.keyless", error);',
+      'count("rpc.upstream", "base.429");',
+      "const consoleLike = { log() {} }; consoleLike.log();",
+      "process.stdout.write(line);",
+    ],
+    invalid: [
+      { code: 'console.error("[markets] refresh failed:", err);', errors: [{ message: NO_CONSOLE }] },
+      { code: "console.log(`page ${page}`);", errors: [{ message: NO_CONSOLE }] },
+      { code: "const warn = console.warn;", errors: [{ message: NO_CONSOLE }] },
     ],
   },
   // Template:

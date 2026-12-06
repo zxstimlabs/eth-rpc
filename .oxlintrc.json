@@ -28,7 +28,8 @@
     "typescript/restrict-template-expressions": "error",
     "import/no-cycle": "error",
     "agent/no-expect-rejects": "error",
-    "agent/no-bare-rate-limit": "error"
+    "agent/no-bare-rate-limit": "error",
+    "agent/no-console": "error"
   },
   "overrides": [
     {
