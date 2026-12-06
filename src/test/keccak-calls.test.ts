@@ -48,11 +48,11 @@ describe("keccak", () => {
     const vectors: [number, number, string][] = [
       [11155111, 0, "0x96d8ae9f552b95d88e676aca85fd396bc8b5e54ed9fb1b5c23e718ae189fcf9d"],
       [11155111, 1, "0xa0fa9baf5150828a23254e61828038f23215806476391ddb1dc6a0845d1224c0"],
-      // Paid once on Base Sepolia for the develop smoke test.
       [84532, 0, "0x50670ddd154eaf8220c9a94e8c7929eed839aa2bdca4ec41b6777fb069ac2d8c"],
       [84532, 1, "0xd40b33bbe0a64d9a429acfe2914ec13c0337f91d0dfac51c2648dfa63c6b4980"],
       [421614, 0, "0xfc3aeaac76b9477a6d1d24d909a97ed6f59f6045a9985306b46a023fa7030f5f"],
       [421614, 1, "0x9ed79cd3567cf60112c21d861216d94df5e73004e05ae5b7ac34b6777f192837"],
+      // Mainnet (billing counts only these); the smoke test checks none is stored or logged.
       [1, 0, "0x5e9642ccd51a3646fc92804d8dfb206c99fbbb89987aff9adeddf84f2b6f885b"],
       [8453, 0, "0x54a73d6891420ecadbdea4efc913a009346bdd63106434bb5f0e691c8f2fafb7"],
       [42161, 0, "0x903fb0a3dbac7fbebb4192145ba44151c649d808f0368055787ffa384cf3f1b5"],

@@ -14,6 +14,7 @@ import {
   PAYMENTS_BATCH_SELECTOR,
   type ChainContract,
 } from "../lib/billing/chain";
+import { billingConfig } from "../config/billing";
 import { BillingUnavailableError } from "../lib/billing/errors";
 import { expectRejection } from "./expect";
 import { bodyText, jsonRecord, mockFetch, recordOf, urlOf } from "./fakes";
@@ -28,6 +29,8 @@ const memoFor = (chainId: number, n: number) => `0x${word(chainId * 1_000_000 + 
 
 type FakeChain = {
   contract: string;
+  /** What the upstream answers to eth_chainId. */
+  chainId: number;
   /** memo → payment. */
   paid: Map<string, { token: string; amount: bigint; paidAt: number }>;
   /** Make every call fail this way. */
@@ -37,9 +40,11 @@ type FakeChain = {
 let chains: Map<string, FakeChain>;
 /** Chainlink rounds of the current phase: aggregator round id i + 1. */
 let rounds: { answer: bigint; updatedAt: number }[];
-let calls: { url: string; method: string; params: unknown[]; headers: Headers }[];
+let calls: { url: string; method: string; headers: Headers }[];
 /** Make the price feed answer garbage. */
 let feedGarbage: boolean;
+/** What the price feed's upstream answers to eth_chainId. */
+let feedChainId: number;
 
 /** The eth_call a ChainPayments request makes: target, calldata and block tag. */
 const ethCallOf = (init: RequestInit | undefined) => {
@@ -71,10 +76,18 @@ beforeEach(() => {
   rounds = [{ answer: 2_000n * 10n ** 8n, updatedAt: NOW - 600 }];
   calls = [];
   feedGarbage = false;
+  feedChainId = 1;
   mockFetch(async (input, init) => {
     const url = urlOf(input);
-    const { method, params, to, data, tag } = ethCallOf(init);
-    calls.push({ url, method, params, headers: new Headers(init?.headers) });
+    const { method } = jsonRecord(bodyText(init));
+    calls.push({ url, method: typeof method === "string" ? method : "", headers: new Headers(init?.headers) });
+    const chain = chains.get(url);
+    if (chain?.broken === "throws") throw new Error("connection refused");
+    if (chain?.broken === "http") return new Response("bad gateway", { status: 502 });
+    if (chain?.broken === "rpc-error") return revert();
+    if (method === "eth_chainId") return ok(`0x${(chain?.chainId ?? feedChainId).toString(16)}`);
+
+    const { to, data, tag } = ethCallOf(init);
     expect(method).toBe("eth_call");
     expect(tag).toBe("latest");
 
@@ -87,10 +100,7 @@ beforeEach(() => {
       return roundResult(id & ((1n << 64n) - 1n));
     }
 
-    const chain = chains.get(url)!;
-    if (chain.broken === "throws") throw new Error("connection refused");
-    if (chain.broken === "http") return new Response("bad gateway", { status: 502 });
-    if (chain.broken === "rpc-error") return revert();
+    if (!chain) throw new Error(`no fake chain at ${url}`);
     if (chain.broken === "not-rpcpay" || to !== chain.contract) return ok("0x");
     expect(data.slice(0, 10)).toBe(PAYMENTS_BATCH_SELECTOR);
     const body = data.slice(10);
@@ -114,7 +124,7 @@ afterEach(() => {
 /** A fake chain at `url`, and its contract entry. */
 const addChain = (url: string, chainId: number, confirmSec = 30): ChainContract => {
   const contract = `0x${chainId.toString(16).padStart(40, "c")}`;
-  chains.set(url, { contract, paid: new Map() });
+  chains.set(url, { contract, chainId, paid: new Map() });
   return { chainId, address: contract, confirmSec, rpcUrl: url };
 };
 
@@ -125,14 +135,56 @@ const pay = (contract: ChainContract, n: number, amount = 5_000_000n, paidAt = N
 const reader = (contracts: ChainContract[], opts: { gapLimit?: number; maxBatches?: number; maxAgeSec?: number } = {}) =>
   new ChainPayments({
     contracts,
-    ethUsdFeed: { rpcUrl: "http://feed.test", address: "0xfeed", maxAgeSec: opts.maxAgeSec ?? 3 * 3600 },
+    ethUsdFeed: { rpcUrl: "http://feed.test", chainId: 1, address: "0xfeed", maxAgeSec: opts.maxAgeSec ?? 3 * 3600 },
     timeoutMs: 1_000,
     gapLimit: opts.gapLimit ?? 4,
     maxBatches: opts.maxBatches ?? 25,
     now: () => NOW,
   });
 
-const chainCalls = (url: string) => calls.filter((c) => c.url === url).length;
+/** eth_calls made to `url` (chain-id checks not counted). */
+const chainCalls = (url: string) => calls.filter((c) => c.url === url && c.method === "eth_call").length;
+
+describe("which payments count", () => {
+  test("only the RpcPay contracts on Ethereum, Base and Arbitrum mainnet, never a testnet", () => {
+    const contracts = Object.fromEntries(
+      Object.entries(billingConfig.payments.contracts).map(([chain, c]) => [chain, `${c.chainId} ${c.address.toLowerCase()}`])
+    );
+    const rpcPay = "0xa429f17a2402cec6cbbec9253f0a636e2b09bac2";
+    expect(contracts).toEqual({ ethereum: `1 ${rpcPay}`, base: `8453 ${rpcPay}`, arbitrum: `42161 ${rpcPay}` });
+    expect(billingConfig.payments.ethUsdFeed).toMatchObject({ chain: "ethereum", chainId: 1 });
+  });
+
+  test("each upstream's chain id is checked once, before its first read", async () => {
+    const base = addChain("http://base.test", 8453);
+    const payments = reader([base]);
+    await payments.find(memoFor);
+    await payments.find(memoFor);
+    expect(calls.filter((c) => c.url === base.rpcUrl).map((c) => c.method)).toEqual(["eth_chainId", "eth_call", "eth_call"]);
+  });
+
+  test("an upstream on another chain (a testnet behind a mainnet URL) is a failed chain: nothing read, nothing counted", async () => {
+    const good = addChain("http://base.test", 8453);
+    const wrong = addChain("http://eth.test", 1);
+    pay(good, 0);
+    pay(wrong, 0); // RpcPay's address, but on Sepolia
+    chains.get(wrong.rpcUrl)!.chainId = 11155111;
+    const payments = reader([good, wrong]);
+    for (let i = 0; i < 2; i++) {
+      // ...every time: a wrong answer isn't remembered as checked.
+      const { found, failed } = await payments.find(memoFor);
+      expect(found.map((p) => p.memo)).toEqual([memoFor(8453, 0)]);
+      expect(failed).toBe(1);
+    }
+    expect(chainCalls(wrong.rpcUrl)).toBe(0);
+  });
+
+  test("a price feed upstream on another chain → BillingUnavailableError", async () => {
+    feedChainId = 11155111;
+    await expectRejection(reader([]).ethUsdAt(NOW), BillingUnavailableError);
+    expect(chainCalls("http://feed.test")).toBe(0);
+  });
+});
 
 describe("selectors", () => {
   test("match `cast sig`", () => {

@@ -15,6 +15,12 @@
  * walked back from the latest (usually zero or one step), so waiting for the
  * price to rise buys nothing.
  *
+ * Every upstream must first answer `eth_chainId` with the chain the contract
+ * is configured for. RpcPay has the same address on every chain it's on, and
+ * a testnet deploy can land there too, so an upstream URL pointing at the
+ * wrong network would otherwise let free testnet ETH buy credits. A wrong
+ * chain counts as a failed chain (503, retry) and as `scan.wrong_chain`.
+ *
  * Every failure (network, timeout, JSON-RPC error, a result that isn't
  * RpcPay- or Chainlink-shaped) is a BillingUnavailableError, or counts as a
  * failed chain. Nothing is logged.
@@ -65,7 +71,7 @@ export type ChainContract = PayContract & { rpcUrl: string };
 
 export type ChainPaymentsOptions = {
   contracts: ChainContract[];
-  ethUsdFeed: { rpcUrl: string; address: string; maxAgeSec: number };
+  ethUsdFeed: { rpcUrl: string; chainId: number; address: string; maxAgeSec: number };
   timeoutMs: number;
   gapLimit: number;
   maxBatches: number;
@@ -85,6 +91,8 @@ const AGGREGATOR_ROUND_MASK = (1n << 64n) - 1n;
 
 export class ChainPayments implements PaymentSource {
   private readonly now: () => number;
+  /** "chainId@url" pairs whose upstream answered that chain id (an upstream doesn't change chains). */
+  private readonly checkedChains = new Set<string>();
 
   constructor(private readonly options: ChainPaymentsOptions) {
     this.now = options.now ?? (() => Math.floor(Date.now() / 1000));
@@ -154,6 +162,7 @@ export class ChainPayments implements PaymentSource {
   /** One chain: batches of `gapLimit` memos until a batch has nothing paid. */
   private async scanChain(contract: ChainContract, memoFor: MemoFor): Promise<FoundPayment[]> {
     const { gapLimit, maxBatches } = this.options;
+    await this.checkChain(contract.rpcUrl, contract.chainId);
     const confirmedBy = this.now() - contract.confirmSec;
     const found: FoundPayment[] = [];
     for (let batch = 0; batch < maxBatches; batch++) {
@@ -212,7 +221,8 @@ export class ChainPayments implements PaymentSource {
   }
 
   private async feedCall(data: string): Promise<string> {
-    const { rpcUrl, address } = this.options.ethUsdFeed;
+    const { rpcUrl, chainId, address } = this.options.ethUsdFeed;
+    await this.checkChain(rpcUrl, chainId);
     const out = await this.call(rpcUrl, "eth_call", [{ to: address, data }, "latest"]);
     // (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound)
     if (!/^0x[0-9a-fA-F]{320}$/.test(out)) throw new BillingUnavailableError();
@@ -223,6 +233,18 @@ export class ChainPayments implements PaymentSource {
     const updatedAt = word(out, 3);
     if (updatedAt === 0n) throw new BillingUnavailableError(); // round doesn't exist
     return { answer: BigInt.asIntN(256, word(out, 1)), updatedAt: Number(updatedAt) };
+  }
+
+  /** Throws unless the upstream at `url` is on `chainId` (see the top of this file). */
+  private async checkChain(url: string, chainId: number): Promise<void> {
+    const key = `${chainId}@${url}`;
+    if (this.checkedChains.has(key)) return;
+    const answer = await this.call(url, "eth_chainId", []);
+    if (!/^0x[0-9a-fA-F]{1,16}$/.test(answer) || BigInt(answer) !== BigInt(chainId)) {
+      count("scan.wrong_chain", chainId);
+      throw new BillingUnavailableError();
+    }
+    this.checkedChains.add(key);
   }
 
   /** One JSON-RPC call; returns its (string) result. */

@@ -4,7 +4,7 @@
  * Redis prefix and small lease sizes.
  */
 
-import { billingConfig, type PayNetwork } from "../../config/billing";
+import { billingConfig } from "../../config/billing";
 import { db } from "../../db";
 import { redis } from "../redis";
 import { upstreamFor } from "../upstreams";
@@ -13,18 +13,6 @@ import { ChainPayments } from "./chain";
 import { LeaseStore } from "./leases";
 import { CreditScanner } from "./scanner";
 
-/**
- * Which RpcPay contracts this environment credits (`PAY_NETWORK`): mainnet
- * in production, testnet everywhere else. Required, like the upstream URLs.
- */
-const payNetwork = ((): PayNetwork => {
-  const value = process.env.PAY_NETWORK;
-  if (value !== "mainnet" && value !== "testnet") {
-    throw new Error("PAY_NETWORK must be mainnet or testnet");
-  }
-  return value;
-})();
-
 const upstream = (chain: string): string => {
   const url = upstreamFor(chain);
   if (!url) throw new Error(`billing config names unknown chain ${chain}`);
@@ -32,11 +20,13 @@ const upstream = (chain: string): string => {
 };
 
 export const paymentSource = new ChainPayments({
-  contracts: Object.entries(billingConfig.payments.networks[payNetwork]).map(
-    ([chain, contract]) => ({ ...contract, rpcUrl: upstream(chain) })
-  ),
+  contracts: Object.entries(billingConfig.payments.contracts).map(([chain, contract]) => ({
+    ...contract,
+    rpcUrl: upstream(chain),
+  })),
   ethUsdFeed: {
     rpcUrl: upstream(billingConfig.payments.ethUsdFeed.chain),
+    chainId: billingConfig.payments.ethUsdFeed.chainId,
     address: billingConfig.payments.ethUsdFeed.address,
     maxAgeSec: billingConfig.payments.ethUsdFeed.maxAgeSec,
   },

@@ -17,7 +17,7 @@ Every endpoint is designed to be called directly from a browser: open CORS, per-
 
 ```bash
 bun install
-cp .env.example .env.local   # then fill in REDIS_URL, DATABASE_URL, PAY_NETWORK and all six *_RPC_URL values
+cp .env.example .env.local   # then fill in REDIS_URL, DATABASE_URL and all six *_RPC_URL values
 bun run dev
 ```
 
@@ -169,7 +169,9 @@ sealed     = view_key XOR keccak256("zxstim-rpc/seal/v1" ‖ api_key)           
 
 Only hashing and XOR, no public-key cryptography, so nothing here is weakened by quantum computers beyond Grover's square root (a 256-bit secret keeps 128 bits of security). Secrets and keys must be 32 random bytes: a key hash is stored, so a guessable key could be brute-forced from a database copy.
 
-**Paying.** The wallet calls the ownerless payment contract ([zxstimlabs/rpc-pay-contracts](https://github.com/zxstimlabs/rpc-pay-contracts)) with a fresh `memo_n`: ETH (0.001 / 0.002 / 0.005 / 0.01 / 0.02 / 0.05) or USDC/USDT ($2 / $5 / $10 / $50 / $100) on Ethereum, Base or Arbitrum (testnets for develop). Fixed amounts make payments hard to tell apart; one-time memos make them unlinkable. Funds go straight to the treasury (a Safe); the contract holds nothing and has no owner.
+**Paying.** The wallet calls the ownerless payment contract ([zxstimlabs/rpc-pay-contracts](https://github.com/zxstimlabs/rpc-pay-contracts)), at `0xA429f17A2402ceC6cBBec9253F0a636e2b09Bac2` on Ethereum, Base and Arbitrum, with a fresh `memo_n`: ETH (0.001 / 0.002 / 0.005 / 0.01 / 0.02 / 0.05) or stablecoins ($2 / $5 / $10 / $50 / $100: USDC on all three, USDT on Ethereum, USD₮0 on Arbitrum). Fixed amounts make payments hard to tell apart; one-time memos make them unlinkable. Funds go straight to the treasury (a Safe); the contract holds nothing and has no owner.
+
+**Only mainnet payments count, in every environment.** Testnet ETH is free, so a testnet contract that counted would hand out free credits. RpcPay's testnet deploys exist (for the contract's own tests), and a future one can land at the mainnet address, so the server checks each upstream's `eth_chainId` before it reads a contract: an upstream URL pointing at the wrong network means a failed chain (503), never credits.
 
 **Crediting — no claim call.** The contract stores each payment by memo (`paymentsBatch(memos) → (token, amount, paidAt)[]`; a memo can be paid once). The server finds an account's payments itself, without learning anything it keeps:
 
@@ -177,7 +179,7 @@ Only hashing and XOR, no public-key cryptography, so nothing here is weakened by
 - Every billed request and balance read carries the API key. When the account is out of credits, running low (below 2,000), or the wallet reads its balance, the server unseals the view key in memory, reads the account's memos on each chain (`paymentsBatch`, 20 at a time until a batch has nothing paid; one `eth_call` for most accounts), credits new payments once they're a few blocks deep, and forgets the view key. A new account's first request picks up its payment in the same request.
 - $1 = 10,000 credits: stablecoins at $1, ETH at Chainlink's ETH/USD **as of `paidAt`** (rounds walked back from the latest), so waiting for the price to rise buys nothing.
 - Scans cost upstream calls and accounts are free to create, so they're rationed: one per account per 30 s when asked (10 min in the background), 200 per client IP and 2,000 in total per UTC day (`billingConfig.scan`).
-- `PAY_NETWORK` decides which contracts count: mainnet in production, testnet on develop. **`payments` has no account column**; the payment ↔ account link exists only during a scan. After a lost phone, the seed re-derives the account and its keys, and nothing was ever waiting to be claimed.
+- **`payments` has no account column**; the payment ↔ account link exists only during a scan. After a lost phone, the seed re-derives the account and its keys, and nothing was ever waiting to be claimed.
 - Caveat: an operator who started logging API keys could link payments while doing so (as with any server-side secret); Postgres's write-ahead log briefly holds a credit's payment row and balance update together until it's recycled.
 
 **Spending — leases.** Every credit is in exactly one place: Postgres `accounts.balance`, or a Redis *lease* (`src/lib/billing/leases.ts`):
@@ -187,7 +189,7 @@ Only hashing and XOR, no public-key cryptography, so nothing here is weakened by
 - Leases idle for 5 minutes go back to Postgres. Crediting only touches Postgres; the next refill picks it up — there's no cache to invalidate.
 - **Redis keeps nothing on disk.** If it restarts, the leases are gone; a random `epoch` key changes, and each account's next refill sees its `leased` belongs to a dead epoch and **refunds all of it**. The customer loses nothing; we give away at most one lease ($0.10) per active account.
 
-**Not built yet:** mainnet contract deployment and the wallet side. Open: Postgres backups (encrypted, off the box), an `eth_getLogs` block-range cap.
+**Not built yet:** the wallet side. Open: Postgres backups (encrypted, off the box), an `eth_getLogs` block-range cap.
 
 ## Rate limiting
 
@@ -246,7 +248,7 @@ The app sits behind nginx (TLS) and Docker, so its TCP peer is never the real cl
 - **Stack:** app + Redis 8.12 + Postgres 19 (`deploy/compose.yaml`), on a private network; only the app's port is published, on `127.0.0.1`.
 - **Secrets** (the six `*_RPC_URL`) live in the GitHub environment and only reach the server at deploy time, as `/opt/<stack>/.env` (mode 600). The **Postgres password** is generated on the server by `deploy.sh` into `/opt/<stack>/db.env` (mode 600) once per stack and never leaves it. Don't delete production's `db.env`: the data volume was initialised with it.
 - **Access:** the runner joins Tailscale with a per-environment OIDC credential (no stored secret) as `tag:ci`, which the tailnet policy lets reach only `tag:server`'s SSH, as user `deploy`. The server has no public SSH.
-- **develop smoke test** (`deploy/smoke-test.sh`, refuses non-dev stacks): `/health`; every chain returns its correct chain id (catches wrong or swapped secrets); CORS preflight; per-client rate-limit counting in Redis (no raw IPs, 60s expiry, persistence off); billing end to end (an unpaid account's balance read scans all three testnet contracts and finds nothing, its key gets 402; the test account's key finds its real testnet payment with no claim call; spend credits, balance; no IPs, secrets, keys or view keys in Postgres; Postgres logging off); the free allowance counts calls and refuses `debug_*`; a Redis outage → 503 + `Retry-After`, then recovery with the lost lease refunded; every app log line is a safe JSON event (startup first, no errors) with no client IP, key, memo or URL in it.
+- **develop smoke test** (`deploy/smoke-test.sh`, refuses non-dev stacks): `/health`; every chain returns its correct chain id (catches wrong or swapped secrets); CORS preflight; per-client rate-limit counting in Redis (no raw IPs, 60s expiry, persistence off); billing end to end (an unpaid account's balance read scans RpcPay on Ethereum, Base and Arbitrum and finds nothing, its key gets 402; the public test account gets credits written into Postgres (a real payment to a public account would be credits for anyone), spends them, reads its balance; no IPs, secrets, keys, view keys or looked-up memos in Postgres; Postgres logging off); the free allowance counts calls and refuses `debug_*`; a Redis outage → 503 + `Retry-After`, then recovery with the lost lease refunded; every app log line is a safe JSON event (startup first, no errors) with no client IP, key, memo or URL in it.
 - **On the server:** `deploy/deploy.sh` swaps in the new `.env`, pulls, restarts, checks `/health` for 30s, and **rolls back** to the previous image and `.env` if unhealthy.
 - **Rollback by hand:** re-run the workflow for an earlier commit (Actions → CI/CD → Run workflow on that branch), or on the server: `IMAGE=<old ref> HOST_PORT=<port> docker compose -p <stack> -f /opt/<stack>/compose.yaml up -d`. Migrations only move forward, so keep schema changes backward-compatible with the previous image.
 - Workflow logs are public (public repo): nothing in the pipeline prints secrets or container logs.

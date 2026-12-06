@@ -6,8 +6,8 @@
 #   smoke-test.sh <stack> <host-port>
 #
 # For the throwaway "develop" stack only. It stops Redis on purpose (to
-# prove the service fails closed) and writes test accounts and a credited
-# payment into Postgres, so never point it at production.
+# prove the service fails closed) and writes test accounts and credits into
+# Postgres, so never point it at production.
 #
 # Output goes to the public workflow log, so it prints only status codes,
 # chain ids and pass/fail lines — never URLs, headers with secrets, Redis
@@ -98,17 +98,18 @@ echo "== Redis persistence off"
 check "$(compose exec -T redis redis-cli config get save | sed -n 2p)" "" "Redis RDB snapshots off (save)"
 check "$(compose exec -T redis redis-cli config get appendonly | sed -n 2p)" no "Redis AOF off (appendonly)"
 
-echo "== billing: register a key, pay on-chain (no claim call), spend credits"
+echo "== billing: scans read the mainnet RpcPay contracts (no claim call); credits are spent"
 # Fixed test vectors (bash can't compute keccak); src/test/keccak-calls.test.ts
 # asserts them, so they can't drift. Test values only, safe to print.
 S=0x$(printf '11%.0s' $(seq 32))   # account secret
 K=$(printf '22%.0s' $(seq 32))     # API key, as it appears in a URL
+ACCOUNT=0x0363c4eebeccc707e44b819fa9dfe2df56f4e9ed7b656c8580c0611c22a9df5f  # account id of S
 VIEW=1cdf374baadd05bb90fcae2a504ad851382abcdfd94f5aaf1386c6c7471aef0a  # view key of S
-# A real, permanent testnet payment of 0.001 ETH on Base Sepolia to S's first
-# memo there, keccak256("zxstim-rpc/pay/v2" ‖ VIEW ‖ uint256(84532) ‖ uint256(0)) =
-# 0x50670ddd154eaf8220c9a94e8c7929eed839aa2bdca4ec41b6777fb069ac2d8c, so every
-# throwaway develop stack finds it (ETH priced by Chainlink as of the payment).
-# S is a public test vector, and production only accepts mainnet payments.
+# S's first memo on Ethereum, Base and Arbitrum (what its scans look up).
+MEMOS='5e9642ccd51a3646fc92804d8dfb206c99fbbb89987aff9adeddf84f2b6f885b|54a73d6891420ecadbdea4efc913a009346bdd63106434bb5f0e691c8f2fafb7|903fb0a3dbac7fbebb4192145ba44151c649d808f0368055787ffa384cf3f1b5'
+# Billing counts mainnet payments only, and S is public: a real payment to its
+# memo would be credits for anyone. So S's credits are written into Postgres
+# directly; crediting a found payment is covered by the unit tests.
 psql() { compose exec -T postgres psql -U zxstim -d zxstim_rpc -v ON_ERROR_STOP=1 -qtAc "$1"; }
 # POST to /rpc/<chain>/<key> (default $K); prints "<http-code> <x-credits-remaining> <result>".
 billed() {
@@ -130,36 +131,34 @@ rand32() { od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; }
 read -r code _ <<<"$(billed sepolia "$call")"
 check "$code" 401 "unregistered key → 401"
 
-# An account that never paid. Its balance read scans every testnet RpcPay
-# through the real upstreams: 503 would mean a contract didn't answer
-# (wrong address, not RpcPay, upstream down).
+# An account that never paid. Its balance read scans RpcPay on Ethereum, Base
+# and Arbitrum through the real upstreams: 503 would mean a contract didn't
+# answer (wrong address, not RpcPay, an upstream on the wrong chain or down).
 U=0x$(rand32) UK=$(rand32)
 read -r code _ <<<"$(v1 POST /v1/account/keys "Account $U" "{\"key\":\"$UK\"}")"
 check "$code" 201 "register an unpaid account's key"
-check "$(v1 GET /v1/account "Bearer 0x$UK")" '200 {"credits":0}' "unpaid account: every testnet RpcPay answered, nothing found"
+check "$(v1 GET /v1/account "Bearer 0x$UK")" '200 {"credits":0}' "unpaid account: RpcPay on Ethereum, Base and Arbitrum answered, nothing found"
 read -r code _ <<<"$(billed sepolia "$call" "$UK")"
 check "$code" 402 "unpaid account's key → 402"
 
-# The paid account: registering its key is all it takes; the balance read
-# finds the on-chain payment.
+# The credited account: register its key, give it credits.
 read -r code _ <<<"$(v1 POST /v1/account/keys "Account $S" "{\"key\":\"$K\"}")"
 check "$code" 201 "register the key with the account secret"
-read -r code body <<<"$(v1 GET /v1/account "Bearer 0x$K")"
-credits=$(printf '%s' "$body" | sed -n 's/^{"credits":\([0-9][0-9]*\)}$/\1/p')
-if [ "$code" = 200 ] && [ "${credits:-0}" -gt 5 ]; then pass "found the testnet payment without a claim call ($credits credits)"; else fail "find the testnet payment (HTTP $code $body)"; fi
-credits=${credits:-0}
+credits=1000
+check "$(psql "with a as (update accounts set balance = $credits where id = '$ACCOUNT' returning 1) select count(*) from a")" 1 "give the account $credits credits"
+check "$(v1 GET /v1/account "Bearer 0x$K")" "200 {\"credits\":$credits}" "its balance read scans and shows them"
 
 check "$(billed sepolia "$call")" "200 $((credits - 1)) 0xaa36a7" "billed eth_chainId on sepolia (1 credit)"
 read -r code left _ <<<"$(billed base-sepolia "$batch")"
 check "$code $left" "200 $((credits - 4))" "billed batch of 3 on base-sepolia (3 credits)"
 read -r code body <<<"$(v1 GET /v1/account "Bearer 0x$K")"
 check "$code $body" "200 {\"credits\":$((credits - 4))}" "GET /v1/account balance"
-check "$(psql 'select count(*) from payments')" 1 "one credited payment recorded"
+check "$(psql 'select count(*) from payments')" 0 "no payments recorded (none were made)"
 check "$(psql "select count(*) from information_schema.columns where table_name = 'payments' and column_name like '%account%'")" 0 "payments table has no account column"
 dump=$(compose exec -T postgres pg_dump -U zxstim -d zxstim_rpc --data-only 2>/dev/null)
 printf '%s' "$dump" | grep -qE '198\.51\.100|203\.0\.113' && fail "a client IP appears in Postgres" || pass "no client IPs in Postgres"
 printf '%s' "$dump" | grep -qiE "${S#0x}|$K|$VIEW|${U#0x}|$UK" && fail "a secret, key or view key appears in Postgres" || pass "Postgres holds only hashes and sealed view keys (no secrets, keys or view keys)"
-printf '%s' "$dump" | grep -qi 50670ddd154eaf8220c9a94e8c7929eed839aa2bdca4ec41b6777fb069ac2d8c && pass "the credited memo is recorded (once, below)" || fail "the credited memo isn't in payments"
+printf '%s' "$dump" | grep -qiE "$MEMOS" && fail "a memo the scans looked up appears in Postgres" || pass "no looked-up memos in Postgres"
 check "$(psql 'show log_min_error_statement')" panic "Postgres never logs query text (log_min_error_statement)"
 compose logs --no-color postgres 2>/dev/null | grep -qE '198\.51\.100|203\.0\.113|172\.[0-9]+\.[0-9]+\.[0-9]+' && fail "Postgres logged a client address" || pass "Postgres log has no client addresses"
 
@@ -185,7 +184,7 @@ check "$(printf '%s\n' "$applog" | head -1)" '{"event":"started","port":8000}' "
 total=$(printf '%s\n' "$applog" | grep -c . | tr -d ' '); good=$(printf '%s\n' "$applog" | grep -cE '^\{"event":"(started|error|summary)"' | tr -d ' ')
 check "$good" "$total" "every line is a JSON started/error/summary event"
 check "$(printf '%s\n' "$applog" | grep -c '"event":"error"' | tr -d ' ')" 0 "no unexpected errors (bugs) were logged"
-printf '%s' "$applog" | grep -qiE "203\.0\.113|198\.51\.100|${S#0x}|$K|$VIEW|${U#0x}|$UK|50670ddd|alchemy|https?:" \
+printf '%s' "$applog" | grep -qiE "203\.0\.113|198\.51\.100|${S#0x}|$K|$VIEW|${U#0x}|$UK|$MEMOS|alchemy|https?:" \
   && fail "the app log contains a client IP, secret, key, memo or URL" || pass "no IPs, secrets, keys, memos or URLs in the app log"
 
 echo

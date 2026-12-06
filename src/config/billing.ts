@@ -24,39 +24,51 @@ export type PayContract = {
   confirmSec: number;
 };
 
-export type PayNetwork = "mainnet" | "testnet";
+/**
+ * The chains whose RpcPay payments buy credits: mainnets only, in every
+ * environment. Testnet ETH is free, so a testnet contract that counted
+ * would hand out free credits.
+ */
+export type PayChain = "ethereum" | "base" | "arbitrum";
+
+/**
+ * RpcPay's address on all three mainnets (deployed with CREATE3 through
+ * CreateX from zxstimlabs/rpc-pay-contracts 3157092; verified on the block
+ * explorers and Sourcify). The same deploy on a testnet would land here too,
+ * so the address alone doesn't tell mainnet from testnet: every read also
+ * checks the upstream's chain id (lib/billing/chain.ts).
+ */
+const RPC_PAY = "0xA429f17A2402ceC6cBBec9253F0a636e2b09Bac2";
 
 export const billingConfig = {
   /** Credits per US dollar paid: 1 credit = 1 call, $1 = 10,000 calls. */
   creditsPerUsd: 10_000,
 
   /**
-   * Where credits are bought: one ownerless RpcPay contract per chain
-   * (zxstimlabs/rpc-pay-contracts), keyed by the chain's /rpc path name,
-   * whose upstream (lib/upstreams.ts) is used to read it. The `PAY_NETWORK`
-   * env var picks the set an environment credits: production takes mainnet
-   * payments only, so testnet ETH never buys real credits.
+   * Where credits are bought: the ownerless RpcPay contract
+   * (zxstimlabs/rpc-pay-contracts) on each mainnet, keyed by the chain's
+   * /rpc path name, whose upstream (lib/upstreams.ts) is used to read it.
+   * No testnets, in any environment (see `PayChain`).
    *
    * A scan reads `paymentsBatch(memos)` from each contract (one eth_call
-   * per 20 memos per chain, no log scanning). Stablecoins (6 decimals) count
-   * at $1 per unit; ETH at the Chainlink ETH/USD price when it was paid.
+   * per 20 memos per chain, no log scanning). Stablecoins (6 decimals: USDC
+   * everywhere, USDT on Ethereum, USD₮0 on Arbitrum; the contract accepts
+   * nothing else) count at $1 per unit; ETH at the Chainlink ETH/USD price
+   * when it was paid.
    */
   payments: {
-    networks: {
-      // Not deployed on mainnets yet; production credits nothing until it is.
-      mainnet: {} as Record<string, PayContract>,
-      testnet: {
-        sepolia: { chainId: 11155111, address: "TODO", confirmSec: 36 }, // 3 blocks
-        "base-sepolia": { chainId: 84532, address: "TODO", confirmSec: 20 }, // 10 blocks
-        "arbitrum-sepolia": { chainId: 421614, address: "TODO", confirmSec: 5 }, // ~20 blocks
-      },
-    } satisfies Record<PayNetwork, Record<string, PayContract>>,
+    contracts: {
+      ethereum: { chainId: 1, address: RPC_PAY, confirmSec: 36 }, // 3 blocks
+      base: { chainId: 8453, address: RPC_PAY, confirmSec: 20 }, // 10 blocks
+      arbitrum: { chainId: 42161, address: RPC_PAY, confirmSec: 5 }, // ~20 blocks
+    } satisfies Record<PayChain, PayContract>,
     /**
      * Chainlink ETH/USD (8 decimals) on Ethereum mainnet. ETH is the same
      * asset on every chain, so this one feed prices ETH paid on any of them.
      */
     ethUsdFeed: {
       chain: "ethereum",
+      chainId: 1,
       address: "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
       /**
        * A round older than this when the payment was made means the feed

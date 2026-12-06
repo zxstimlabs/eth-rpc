@@ -39,6 +39,7 @@ export type Metric =
   | "unavailable" //             label: redis | billing (a 503 was served)
   | "scan" //                    label: scanned | recent | rationed
   | "scan.chain_failed" //       label: chain id
+  | "scan.wrong_chain" //        label: chain id (its upstream is on another chain)
   | "failed" //                  label: where a background task failed (Redis/Postgres down)
   | "error.repeated"; //         label: where (repeats of an already-logged error)
 
