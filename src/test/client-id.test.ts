@@ -7,8 +7,7 @@ import { describe, expect, test } from "bun:test";
 import { clientIp, hashClientIp, ipBucket } from "../lib/client-id";
 
 /** Minimal stand-in for Bun's server: the TCP peer is always `peer`. */
-const serverWithPeer = (peer: string) =>
-  ({ requestIP: () => ({ address: peer, family: "IPv4", port: 1 }) }) as never;
+const serverWithPeer = (peer: string) => ({ requestIP: () => ({ address: peer }) });
 
 const req = (headers: Record<string, string> = {}) =>
   new Request("http://localhost/rpc/ethereum", { headers });

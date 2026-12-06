@@ -5,7 +5,7 @@
  * Each test uses a fresh account with its own credits.
  */
 
-import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { migrateDb } from "../db";
 import { redis } from "../lib/redis";
 import { accountStore, creditScanner, leaseStore } from "../lib/billing";
@@ -14,6 +14,7 @@ import type { ScanMode, ScanOutcome } from "../lib/billing/scanner";
 import { billingConfig } from "../config/billing";
 import { accountIdOf, keyHashOf, parseHex32 } from "../lib/keccak";
 import { rpcKeyed, rpcKeyedRateLimitStore } from "../modules/rpc";
+import { bodyText, mockFetch, rpcErrorOf } from "./fakes";
 import { randomHex32, setBalance } from "./helpers";
 
 /** A registered API key for a fresh account holding `credits`. */
@@ -38,12 +39,10 @@ const post = (path: string, body: unknown, headers: Record<string, string> = {})
 
 const remaining = (res: Response) => Number(res.headers.get("x-credits-remaining"));
 
-const originalFetch = globalThis.fetch;
 let upstream: { calls: number; status: number; throws: boolean; lastBody: string | null };
 
 // The scanner, stubbed: records each scan and answers `scanResult` (which
 // may credit the account first, like a real scan finding a payment).
-const originalScan = creditScanner.scan;
 let scans: { accountId: string; mode: ScanMode }[];
 let scanResult: (accountId: string) => Promise<ScanOutcome>;
 
@@ -56,25 +55,24 @@ beforeEach(async () => {
   await rpcKeyedRateLimitStore.reset();
   scans = [];
   scanResult = async () => ({ status: "scanned", credited: 0, failed: 0 });
-  creditScanner.scan = async (accountId, _key, _client, mode) => {
+  spyOn(creditScanner, "scan").mockImplementation(async (accountId, _key, _client, mode) => {
     scans.push({ accountId, mode });
     return scanResult(accountId);
-  };
+  });
   upstream = { calls: 0, status: 200, throws: false, lastBody: null };
-  globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+  mockFetch(async (_input, init) => {
     upstream.calls++;
-    upstream.lastBody = new TextDecoder().decode(init?.body as ArrayBuffer);
+    upstream.lastBody = bodyText(init);
     if (upstream.throws) throw new Error("connection refused");
     return new Response('{"jsonrpc":"2.0","id":1,"result":"0x1"}', {
       status: upstream.status,
       headers: { "content-type": "application/json" },
     });
-  }) as typeof globalThis.fetch;
+  });
 });
 
 afterEach(() => {
-  globalThis.fetch = originalFetch;
-  creditScanner.scan = originalScan;
+  mock.restore();
 });
 
 describe("POST /rpc/{chain}/{key}", () => {
@@ -110,9 +108,7 @@ describe("POST /rpc/{chain}/{key}", () => {
 
     const res = await post(`/rpc/ethereum/${key}`, call(), { origin: "https://app.example.com" });
     expect(res.status).toBe(402);
-    expect(((await res.json()) as { error: { message: string } }).error.message).toBe(
-      "out of credits"
-    );
+    expect((await rpcErrorOf(res)).message).toBe("out of credits");
     expect(res.headers.get("access-control-allow-origin")).toBeTruthy();
     expect(upstream.calls).toBe(2);
   });
@@ -174,18 +170,13 @@ describe("POST /rpc/{chain}/{key}", () => {
 
   test("billing unavailable → 503 with Retry-After, nothing proxied", async () => {
     const { key } = await paidKey(10);
-    const original = leaseStore.spend;
-    leaseStore.spend = async () => {
+    spyOn(leaseStore, "spend").mockImplementation(async () => {
       throw new BillingUnavailableError();
-    };
-    try {
-      const res = await post(`/rpc/ethereum/${key}`, call());
-      expect(res.status).toBe(503);
-      expect(res.headers.get("retry-after")).toBe("5");
-      expect(upstream.calls).toBe(0);
-    } finally {
-      leaseStore.spend = original;
-    }
+    });
+    const res = await post(`/rpc/ethereum/${key}`, call());
+    expect(res.status).toBe(503);
+    expect(res.headers.get("retry-after")).toBe("5");
+    expect(upstream.calls).toBe(0);
   });
 
   test("the browser may read X-Credits-Remaining (CORS expose)", async () => {

@@ -22,7 +22,9 @@ import {
   viewKeyOf,
 } from "../lib/keccak";
 import { RedisRateLimitContext } from "../lib/redis-rate-limit";
+import { strs } from "../lib/redis-reply";
 import { accountRow, randomHex32 } from "./helpers";
+import { expectRejection } from "./expect";
 
 const RUN = `test:${crypto.randomUUID()}:`;
 const USDC = "0x036cbd53842c5426634e7929541ec2318f3dcf7e";
@@ -177,7 +179,7 @@ describe("CreditScanner", () => {
     const scanner = scannerWith({ prefix: `${RUN}ration:` });
     const { accountId, key } = await newAccount();
     await scanner.scan(accountId, key, "opaque-client-digest", "asked", Date.now());
-    const keys = (await redis.send("KEYS", [`${prefix}scan:*`])) as string[];
+    const keys = strs(await redis.send("KEYS", [`${prefix}scan:*`]));
     expect(keys).toHaveLength(3);
     for (const k of keys) {
       expect(Number(await redis.send("PTTL", [k]))).toBeGreaterThan(0);
@@ -212,9 +214,7 @@ describe("CreditScanner", () => {
       creditsPerUsd: 10_000,
     });
     const a = await newAccount();
-    await expect(scanner.scan(a.accountId, a.key, "client", "asked")).rejects.toBeInstanceOf(
-      BillingUnavailableError
-    );
+    await expectRejection(scanner.scan(a.accountId, a.key, "client", "asked"), BillingUnavailableError);
     dead.close();
   });
 });

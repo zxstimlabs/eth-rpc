@@ -8,6 +8,8 @@ import { RedisClient } from "bun";
 import { redis } from "../lib/redis";
 import { FreeQuota, type FreeQuotaOptions } from "../lib/free-quota";
 import { RateLimiterUnavailableError } from "../lib/redis-rate-limit";
+import { int, strs } from "../lib/redis-reply";
+import { expectRejection } from "./expect";
 
 const RUN = `test:${crypto.randomUUID()}:`;
 
@@ -25,6 +27,9 @@ const makeQuota = (name: string, overrides: Partial<FreeQuotaOptions> = {}) =>
 /** 2026-12-06 23:59:00 UTC: one minute before the day's budgets reset. */
 const LATE = Date.UTC(2026, 11, 6, 23, 59, 0);
 const NEXT_DAY = Date.UTC(2026, 11, 7, 0, 0, 1);
+
+/** A key's remaining time to live, in ms. */
+const ttl = async (key: string) => int(await redis.send("PTTL", [key]));
 
 beforeAll(async () => {
   await redis.connect();
@@ -83,13 +88,12 @@ describe("FreeQuota", () => {
   test("every counter expires: minute keys with the window, day keys after midnight", async () => {
     const quota = makeQuota("ttl");
     await quota.take("client-digest", 1, LATE);
-    const keys = ((await redis.send("KEYS", [`${RUN}ttl:*`])) as string[]).sort();
+    const keys = strs(await redis.send("KEYS", [`${RUN}ttl:*`])).toSorted();
     expect(keys).toEqual([
       `${RUN}ttl:day:2026-12-06:client-digest`,
       `${RUN}ttl:min:client-digest`,
       `${RUN}ttl:total:2026-12-06`,
     ]);
-    const ttl = async (key: string) => Number(await redis.send("PTTL", [key]));
     expect(await ttl(keys[1]!)).toBeGreaterThan(59_000);
     expect(await ttl(keys[1]!)).toBeLessThanOrEqual(60_000);
     for (const key of [keys[0]!, keys[2]!]) {
@@ -113,7 +117,7 @@ describe("FreeQuota", () => {
       totalPerDay: 12,
       minuteMs: 60_000,
     });
-    await expect(quota.take("a", 1)).rejects.toBeInstanceOf(RateLimiterUnavailableError);
+    await expectRejection(quota.take("a", 1), RateLimiterUnavailableError);
     dead.close();
   });
 });

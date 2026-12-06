@@ -3,14 +3,12 @@
  * exercised on /rpc/ethereum (every chain shares `RpcService.proxy`); the
  * routing table is checked for every chain.
  *
- * These tests replace `globalThis.fetch` with a mock that captures the
+ * These tests mock `globalThis.fetch` (mockFetch, a spy) to capture the
  * outbound request. That lets us assert privacy behaviour (stripped
  * headers, fixed User-Agent, byte-exact body passthrough) without making
  * real network calls.
  *
- * `afterEach` restores the original fetch so the mock cannot leak into
- * other test files (Bun may run test files in separate workers, but we
- * don't rely on that).
+ * `afterEach` restores every mock so none can leak into other test files.
  *
  * Rate-limit counts and the free allowance live in Redis, so these tests
  * need `REDIS_URL` pointing at a disposable Redis. Both are cleared before
@@ -18,15 +16,9 @@
  * `X-Real-IP` header share the "" client key.)
  */
 
-import {
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  test,
-} from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { freeQuota, rpc, rpcRateLimitStore } from "../modules/rpc";
+import { bodyText, mockFetch, rpcErrorOf, urlOf } from "./fakes";
 import { redis } from "../lib/redis";
 import { RateLimiterUnavailableError } from "../lib/redis-rate-limit";
 import { rpcConfig } from "../config/rpc";
@@ -52,34 +44,27 @@ const UPSTREAM_RESPONSE_BODY = JSON.stringify({
 });
 
 describe("POST /rpc/ethereum", () => {
-  const originalFetch = globalThis.fetch;
   let lastCall: FetchArgs | null;
   let mockStatus: number;
+  let unreachable: boolean;
 
   beforeEach(() => {
     lastCall = null;
     mockStatus = 200;
-
-    // Replace fetch with a capturing mock. We accept the loose `any` here
-    // because we're intentionally narrowing to the 2-arg form the proxy
-    // actually uses.
-    globalThis.fetch = (async (
-      input: string | URL | Request,
-      init?: RequestInit
-    ) => {
-      lastCall = {
-        url: typeof input === "string" ? input : input.toString(),
-        init,
-      };
+    unreachable = false;
+    // A capturing fetch mock.
+    mockFetch(async (input, init) => {
+      if (unreachable) throw new Error("connection refused");
+      lastCall = { url: urlOf(input), init };
       return new Response(UPSTREAM_RESPONSE_BODY, {
         status: mockStatus,
         headers: { "content-type": "application/json" },
       });
-    }) as typeof globalThis.fetch;
+    });
   });
 
   afterEach(() => {
-    globalThis.fetch = originalFetch;
+    mock.restore();
   });
 
   test("forwards POST body byte-for-byte to upstream", async () => {
@@ -103,10 +88,7 @@ describe("POST /rpc/ethereum", () => {
 
     // Verify the upstream received the exact same bytes.
     expect(lastCall).not.toBeNull();
-    const forwardedBody = new TextDecoder().decode(
-      lastCall!.init!.body as ArrayBuffer
-    );
-    expect(forwardedBody).toBe(body);
+    expect(bodyText(lastCall!.init)).toBe(body);
   });
 
   test("strips identifying headers from the outbound request", async () => {
@@ -127,7 +109,7 @@ describe("POST /rpc/ethereum", () => {
       })
     );
 
-    const fwd = new Headers(lastCall!.init!.headers as HeadersInit);
+    const fwd = new Headers(lastCall!.init!.headers);
 
     // User-Agent is overridden to the fixed proxy value.
     expect(fwd.get("user-agent")).toBe("zxstim-rpc/1.0");
@@ -145,9 +127,7 @@ describe("POST /rpc/ethereum", () => {
   });
 
   test("upstream unreachable → a JSON-RPC 502, not a bare 500", async () => {
-    globalThis.fetch = (async () => {
-      throw new Error("connection refused");
-    }) as unknown as typeof globalThis.fetch;
+    unreachable = true;
     const res = await rpc.handle(
       new Request("http://localhost/rpc/ethereum", {
         method: "POST",
@@ -156,7 +136,7 @@ describe("POST /rpc/ethereum", () => {
       })
     );
     expect(res.status).toBe(502);
-    expect(((await res.json()) as { error: { message: string } }).error.message).toBe("upstream unavailable");
+    expect((await rpcErrorOf(res)).message).toBe("upstream unavailable");
   });
 
   test("preserves the upstream HTTP status code", async () => {
@@ -208,19 +188,18 @@ describe("POST /rpc/ethereum", () => {
 });
 
 describe("chain routing", () => {
-  const originalFetch = globalThis.fetch;
   let upstreamUrl: string | null;
 
   beforeEach(() => {
     upstreamUrl = null;
-    globalThis.fetch = (async (input: string | URL | Request) => {
-      upstreamUrl = typeof input === "string" ? input : input.toString();
+    mockFetch(async (input) => {
+      upstreamUrl = urlOf(input);
       return new Response(UPSTREAM_RESPONSE_BODY, { status: 200 });
-    }) as typeof globalThis.fetch;
+    });
   });
 
   afterEach(() => {
-    globalThis.fetch = originalFetch;
+    mock.restore();
   });
 
   // Each path must reach the upstream from its own env var. Catches a
@@ -266,29 +245,29 @@ describe("chain routing", () => {
   });
 });
 
-describe("rate limiting (Redis-backed)", () => {
-  const originalFetch = globalThis.fetch;
-  let upstreamCalls: number;
+/** POST one JSON-RPC call to /rpc/ethereum. */
+const post = (headers: Record<string, string> = {}) =>
+  rpc.handle(
+    new Request("http://localhost/rpc/ethereum", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: CALL,
+    })
+  );
 
-  const post = (headers: Record<string, string> = {}) =>
-    rpc.handle(
-      new Request("http://localhost/rpc/ethereum", {
-        method: "POST",
-        headers: { "content-type": "application/json", ...headers },
-        body: CALL,
-      })
-    );
+describe("rate limiting (Redis-backed)", () => {
+  let upstreamCalls: number;
 
   beforeEach(() => {
     upstreamCalls = 0;
-    globalThis.fetch = (async () => {
+    mockFetch(async () => {
       upstreamCalls++;
       return new Response(UPSTREAM_RESPONSE_BODY, { status: 200 });
-    }) as unknown as typeof globalThis.fetch;
+    });
   });
 
   afterEach(() => {
-    globalThis.fetch = originalFetch;
+    mock.restore();
   });
 
   test("allows `max` requests per window, then answers 429 without proxying", async () => {
@@ -322,55 +301,46 @@ describe("rate limiting (Redis-backed)", () => {
   );
 
   test("fails closed: limiter unavailable → 503 with Retry-After and CORS, no upstream call", async () => {
-    const original = rpcRateLimitStore.increment;
-    rpcRateLimitStore.increment = async () => {
+    spyOn(rpcRateLimitStore, "increment").mockImplementation(async () => {
       throw new RateLimiterUnavailableError();
-    };
-    try {
-      const res = await post({ origin: "https://app.example.com" });
+    });
+    const res = await post({ origin: "https://app.example.com" });
 
-      expect(res.status).toBe(503);
-      expect(await res.text()).toBe("rate limiter unavailable");
-      expect(res.headers.get("retry-after")).toBe(
-        String(rpcConfig.rateLimit.unavailableRetryAfterSec)
-      );
-      expect(res.headers.get("access-control-allow-origin")).toBeTruthy();
-      expect(upstreamCalls).toBe(0);
-    } finally {
-      rpcRateLimitStore.increment = original;
-    }
+    expect(res.status).toBe(503);
+    expect(await res.text()).toBe("rate limiter unavailable");
+    expect(res.headers.get("retry-after")).toBe(String(rpcConfig.rateLimit.unavailableRetryAfterSec));
+    expect(res.headers.get("access-control-allow-origin")).toBeTruthy();
+    expect(upstreamCalls).toBe(0);
   });
 });
 
+/** A JSON-RPC batch of `n` calls. */
+const batchOf = (n: number, method = "eth_blockNumber") =>
+  JSON.stringify(Array.from({ length: n }, (_, id) => ({ jsonrpc: "2.0", id, method, params: [] })));
+
+/** Send `body` to /rpc/ethereum (GET sends none). */
+const send = (body: string, headers: Record<string, string> = {}, method = "POST") =>
+  rpc.handle(
+    new Request("http://localhost/rpc/ethereum", {
+      method,
+      headers: { "content-type": "application/json", ...headers },
+      body: method === "GET" ? undefined : body,
+    })
+  );
+
 describe("free allowance (keyless)", () => {
-  const originalFetch = globalThis.fetch;
   let upstreamCalls: number;
-
-  const batchOf = (n: number, method = "eth_blockNumber") =>
-    JSON.stringify(Array.from({ length: n }, (_, id) => ({ jsonrpc: "2.0", id, method, params: [] })));
-
-  const send = (body: string, headers: Record<string, string> = {}, method = "POST") =>
-    rpc.handle(
-      new Request("http://localhost/rpc/ethereum", {
-        method,
-        headers: { "content-type": "application/json", ...headers },
-        body: method === "GET" ? undefined : body,
-      })
-    );
-
-  const errorOf = async (res: Response) =>
-    ((await res.json()) as { error: { code: number; message: string } }).error;
 
   beforeEach(() => {
     upstreamCalls = 0;
-    globalThis.fetch = (async () => {
+    mockFetch(async () => {
       upstreamCalls++;
       return new Response(UPSTREAM_RESPONSE_BODY, { status: 200 });
-    }) as unknown as typeof globalThis.fetch;
+    });
   });
 
   afterEach(() => {
-    globalThis.fetch = originalFetch;
+    mock.restore();
   });
 
   test("counts calls, not requests: two batches of 100 use up the minute", async () => {
@@ -382,7 +352,7 @@ describe("free allowance (keyless)", () => {
     const limited = await send(CALL);
     expect(limited.status).toBe(429);
     expect(Number(limited.headers.get("retry-after"))).toBeGreaterThan(0);
-    expect(await errorOf(limited)).toEqual({ code: -32005, message: "rate limited" });
+    expect(await rpcErrorOf(limited)).toEqual({ code: -32005, message: "rate limited" });
     expect(upstreamCalls).toBe(perMinute / maxBatch);
   });
 
@@ -398,7 +368,7 @@ describe("free allowance (keyless)", () => {
       ["trace_* inside a batch", await send(`[${CALL},${batchOf(1, "trace_block").slice(1, -1)}]`), 400, -32601],
     ];
     for (const [name, res, status, code] of cases) {
-      expect([name, res.status, (await errorOf(res)).code]).toEqual([name, status, code]);
+      expect([name, res.status, (await rpcErrorOf(res)).code]).toEqual([name, status, code]);
     }
     expect(upstreamCalls).toBe(0);
     // Nothing above was spent: the whole minute is still there.
@@ -407,38 +377,29 @@ describe("free allowance (keyless)", () => {
   });
 
   test("daily allowance and daily total: 429 with when to retry, CORS kept, not proxied", async () => {
-    const original = freeQuota.take;
-    try {
-      for (const [limit, message] of [
-        ["day", "daily free allowance used up; use an API key for more"],
-        ["total", "free tier at capacity for today; use an API key"],
-      ] as const) {
-        freeQuota.take = async () => ({ ok: false, limit, retryAfterSec: 3600 });
-        const res = await send(CALL, { origin: "https://app.example.com" });
-        expect(res.status).toBe(429);
-        expect(res.headers.get("retry-after")).toBe("3600");
-        expect(res.headers.get("access-control-allow-origin")).toBeTruthy();
-        expect(await errorOf(res)).toEqual({ code: -32005, message });
-      }
-      expect(upstreamCalls).toBe(0);
-    } finally {
-      freeQuota.take = original;
+    const take = spyOn(freeQuota, "take");
+    for (const [limit, message] of [
+      ["day", "daily free allowance used up; use an API key for more"],
+      ["total", "free tier at capacity for today; use an API key"],
+    ] as const) {
+      take.mockImplementation(async () => ({ ok: false, limit, retryAfterSec: 3600 }));
+      const res = await send(CALL, { origin: "https://app.example.com" });
+      expect(res.status).toBe(429);
+      expect(res.headers.get("retry-after")).toBe("3600");
+      expect(res.headers.get("access-control-allow-origin")).toBeTruthy();
+      expect(await rpcErrorOf(res)).toEqual({ code: -32005, message });
     }
+    expect(upstreamCalls).toBe(0);
   });
 
   test("fails closed: allowance unavailable → 503 with Retry-After, not proxied", async () => {
-    const original = freeQuota.take;
-    freeQuota.take = async () => {
+    spyOn(freeQuota, "take").mockImplementation(async () => {
       throw new RateLimiterUnavailableError();
-    };
-    try {
-      const res = await send(CALL);
-      expect(res.status).toBe(503);
-      expect(res.headers.get("retry-after")).toBe(String(rpcConfig.rateLimit.unavailableRetryAfterSec));
-      expect(upstreamCalls).toBe(0);
-    } finally {
-      freeQuota.take = original;
-    }
+    });
+    const res = await send(CALL);
+    expect(res.status).toBe(503);
+    expect(res.headers.get("retry-after")).toBe(String(rpcConfig.rateLimit.unavailableRetryAfterSec));
+    expect(upstreamCalls).toBe(0);
   });
 
   // Needs TRUST_PROXY=1 at module load (set in deploy/compose.test.yaml and CI).

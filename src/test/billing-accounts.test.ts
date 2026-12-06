@@ -15,6 +15,7 @@ import { memoOf, parseHex32 } from "../lib/keccak";
 import { BillingUnavailableError } from "../lib/billing/errors";
 import { RedisRateLimitContext } from "../lib/redis-rate-limit";
 import { accountRow, newAccount, randomHex32 } from "./helpers";
+import { expectRejection } from "./expect";
 
 const RUN = `test:${crypto.randomUUID()}:`;
 const USDC = "0x036cbd53842c5426634e7929541ec2318f3dcf7e";
@@ -129,42 +130,42 @@ describe("creditsFor", () => {
   });
 });
 
-describe("creditPayments", () => {
-  type Paid = { chainId: number; n: number; token?: string; amount: bigint; paidAt?: number };
+type Paid = { chainId: number; n: number; token?: string; amount: bigint; paidAt?: number };
 
-  /**
-   * A PaymentSource holding payments to the account's nth memo per chain.
-   * It derives the memos with the memoFor it's given, like ChainPayments.
-   */
-  const source = (
-    paid: Paid[],
-    { failed = 0, price = () => 2_000n * 10n ** 8n }: { failed?: number; price?: (paidAt: number) => bigint } = {}
-  ): PaymentSource & { pricedAt: number[] } => {
-    const s = {
-      pricedAt: [] as number[],
-      find: async (memoFor: (chainId: number, n: number) => string) => ({
-        found: paid.map(
-          (p): FoundPayment => ({
-            chainId: p.chainId,
-            memo: memoFor(p.chainId, p.n),
-            token: p.token ?? USDC,
-            amount: p.amount,
-            paidAt: p.paidAt ?? 1_765_000_000,
-          })
-        ),
-        failed,
-      }),
-      ethUsdAt: async (paidAt: number) => {
-        s.pricedAt.push(paidAt);
-        return price(paidAt);
-      },
-    };
-    return s;
+/**
+ * A PaymentSource holding payments to the account's nth memo per chain.
+ * It derives the memos with the memoFor it's given, like ChainPayments.
+ */
+const source = (
+  paid: Paid[],
+  { failed = 0, price = () => 2_000n * 10n ** 8n }: { failed?: number; price?: (paidAt: number) => bigint } = {}
+): PaymentSource & { pricedAt: number[] } => {
+  const s = {
+    pricedAt: [] as number[],
+    find: async (memoFor: (chainId: number, n: number) => string) => ({
+      found: paid.map(
+        (p): FoundPayment => ({
+          chainId: p.chainId,
+          memo: memoFor(p.chainId, p.n),
+          token: p.token ?? USDC,
+          amount: p.amount,
+          paidAt: p.paidAt ?? 1_765_000_000,
+        })
+      ),
+      failed,
+    }),
+    ethUsdAt: async (paidAt: number) => {
+      s.pricedAt.push(paidAt);
+      return price(paidAt);
+    },
   };
-  const credit = (src: PaymentSource, accountId: string, viewKey: Uint8Array) =>
-    creditPayments(db, src, accountId, viewKey, 10_000);
-  const newViewKey = () => parseHex32(randomHex32())!;
+  return s;
+};
+const credit = (src: PaymentSource, accountId: string, viewKey: Uint8Array) =>
+  creditPayments(db, src, accountId, viewKey, 10_000);
+const newViewKey = () => parseHex32(randomHex32())!;
 
+describe("creditPayments", () => {
   test("credits each payment once, under the memo derived from the view key", async () => {
     const accountId = await newAccount(5);
     const view = newViewKey();
@@ -192,7 +193,7 @@ describe("creditPayments", () => {
     );
     // 0.001 ETH at $2,000 + 0.001 ETH at $3,000 + $2.
     expect(await credit(src, accountId, view)).toEqual({ credited: 20_000 + 30_000 + 20_000, failed: 0 });
-    expect(src.pricedAt.sort()).toEqual([1_000, 2_000]);
+    expect(src.pricedAt.toSorted((a, b) => a - b)).toEqual([1_000, 2_000]);
 
     // Already credited: not priced again.
     await credit(src, accountId, view);
@@ -235,7 +236,7 @@ describe("creditPayments", () => {
         },
       }
     );
-    await expect(credit(src, accountId, view)).rejects.toBeInstanceOf(BillingUnavailableError);
+    await expectRejection(credit(src, accountId, view), BillingUnavailableError);
     expect(await db.select().from(payments).where(eq(payments.memo, memoOf(view, 84532, 0)))).toEqual([]);
     expect((await accountRow(accountId)).balance).toBe(0);
   });
@@ -256,7 +257,7 @@ describe("creditPayments", () => {
     await credit(source([{ chainId: 84532, n: 0, amount: 2_000_000n }]), accountId, view);
 
     const [row] = await db.select().from(payments).where(eq(payments.memo, memoOf(view, 84532, 0)));
-    expect(Object.keys(row!).sort()).toEqual(["amount", "chainId", "credits", "memo", "token"]);
+    expect(Object.keys(row!).toSorted()).toEqual(["amount", "chainId", "credits", "memo", "token"]);
     expect(JSON.stringify(row)).not.toContain(accountId.slice(2));
   });
 });

@@ -15,6 +15,7 @@ import { LeaseStore, type LeaseOptions } from "../lib/billing/leases";
 import { BillingUnavailableError, InsufficientCreditsError } from "../lib/billing/errors";
 import { RedisRateLimitContext } from "../lib/redis-rate-limit";
 import { accountRow, newAccount, randomHex32 } from "./helpers";
+import { expectRejection } from "./expect";
 
 const RUN = `test:${crypto.randomUUID()}:`;
 
@@ -62,7 +63,7 @@ describe("LeaseStore", () => {
   test("spending drains the whole balance across refills, then 402", async () => {
     const id = await newAccount(25);
     for (let i = 0; i < 25; i++) await store.spend(id, 1);
-    await expect(store.spend(id, 1)).rejects.toBeInstanceOf(InsufficientCreditsError);
+    await expectRejection(store.spend(id, 1), InsufficientCreditsError);
 
     await settle();
     const row = await accountRow(id);
@@ -87,7 +88,7 @@ describe("LeaseStore", () => {
     const id = await newAccount(5);
     await store.spend(id, 3); // takes all 5 into the lease → 2 left
 
-    await expect(store.spend(id, 4)).rejects.toBeInstanceOf(InsufficientCreditsError);
+    await expectRejection(store.spend(id, 4), InsufficientCreditsError);
     expect(await leaseOf(id)).toBe(2);
     expect((await store.spend(id, 2)).lease).toBe(0); // smaller requests still fit
   });
@@ -164,7 +165,7 @@ describe("LeaseStore", () => {
   });
 
   test("an unknown account can't spend", async () => {
-    await expect(store.spend(randomHex32(), 1)).rejects.toBeInstanceOf(InsufficientCreditsError);
+    await expectRejection(store.spend(randomHex32(), 1), InsufficientCreditsError);
   });
 
   test("Redis not connected → BillingUnavailableError, fast", async () => {
@@ -175,9 +176,7 @@ describe("LeaseStore", () => {
     });
     const offline = new LeaseStore(dead, db, options());
     const started = Date.now();
-    await expect(offline.spend(await newAccount(10), 1)).rejects.toBeInstanceOf(
-      BillingUnavailableError
-    );
+    await expectRejection(offline.spend(await newAccount(10), 1), BillingUnavailableError);
     expect(Date.now() - started).toBeLessThan(100);
     dead.close();
   });

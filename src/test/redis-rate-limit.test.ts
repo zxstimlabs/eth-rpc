@@ -13,6 +13,8 @@ import {
   RateLimiterUnavailableError,
   RedisRateLimitContext,
 } from "../lib/redis-rate-limit";
+import { int, strs } from "../lib/redis-reply";
+import { expectRejection } from "./expect";
 
 const RUN = `test:${crypto.randomUUID()}:`;
 
@@ -24,7 +26,7 @@ const makeStore = (name: string, durationMs = 60_000, timeoutMs = 500) => {
   });
   // The plugin normally calls init() with its options; only `duration`
   // matters to this store.
-  store.init({ duration: durationMs } as Parameters<typeof store.init>[0]);
+  store.init({ duration: durationMs });
   return store;
 };
 
@@ -71,7 +73,7 @@ describe("RedisRateLimitContext", () => {
   test("the Redis key expires with the window (never permanent)", async () => {
     const store = makeStore("ttl");
     await store.increment("k");
-    const pttl = (await redis.send("PTTL", [`${RUN}ttl:k`])) as number;
+    const pttl = int(await redis.send("PTTL", [`${RUN}ttl:k`]));
 
     expect(pttl).toBeGreaterThan(0);
     expect(pttl).toBeLessThanOrEqual(60_000);
@@ -116,7 +118,7 @@ describe("RedisRateLimitContext", () => {
   test("stores only the given key and an integer count", async () => {
     const store = makeStore("contents");
     await store.increment("opaque-digest");
-    const keys = (await redis.send("KEYS", [`${RUN}contents:*`])) as string[];
+    const keys = strs(await redis.send("KEYS", [`${RUN}contents:*`]));
 
     expect(keys).toEqual([`${RUN}contents:opaque-digest`]);
     expect(await redis.get(keys[0]!)).toBe("1");
@@ -132,10 +134,10 @@ describe("fails closed", () => {
       connectionTimeout: 200,
     });
     const store = new RedisRateLimitContext(dead, { prefix: RUN, timeoutMs: 500 });
-    store.init({ duration: 60_000 } as Parameters<typeof store.init>[0]);
+    store.init({ duration: 60_000 });
 
     const started = Date.now();
-    await expect(store.increment("k")).rejects.toBeInstanceOf(RateLimiterUnavailableError);
+    await expectRejection(store.increment("k"), RateLimiterUnavailableError);
     expect(Date.now() - started).toBeLessThan(100);
     dead.close();
   });
@@ -149,7 +151,7 @@ describe("fails closed", () => {
     await admin.send("CLIENT", ["PAUSE", "400", "WRITE"]);
 
     const started = Date.now();
-    await expect(store.increment("k")).rejects.toBeInstanceOf(RateLimiterUnavailableError);
+    await expectRejection(store.increment("k"), RateLimiterUnavailableError);
     const elapsed = Date.now() - started;
     expect(elapsed).toBeGreaterThanOrEqual(90);
     expect(elapsed).toBeLessThan(350);

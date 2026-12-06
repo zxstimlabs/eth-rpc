@@ -5,7 +5,7 @@
  * Redis, Postgres or upstream.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import {
   ChainPayments,
   ETH_TOKEN,
@@ -15,6 +15,8 @@ import {
   type ChainContract,
 } from "../lib/billing/chain";
 import { BillingUnavailableError } from "../lib/billing/errors";
+import { expectRejection } from "./expect";
+import { bodyText, jsonRecord, mockFetch, recordOf, urlOf } from "./fakes";
 
 const USDC = "0x1c7d4b196cb0c7b01d743fbc6116a902379c7238";
 const NOW = 1_765_000_000; // unix seconds, pinned
@@ -36,7 +38,21 @@ let chains: Map<string, FakeChain>;
 /** Chainlink rounds of the current phase: aggregator round id i + 1. */
 let rounds: { answer: bigint; updatedAt: number }[];
 let calls: { url: string; method: string; params: unknown[]; headers: Headers }[];
-const originalFetch = globalThis.fetch;
+/** Make the price feed answer garbage. */
+let feedGarbage: boolean;
+
+/** The eth_call a ChainPayments request makes: target, calldata and block tag. */
+const ethCallOf = (init: RequestInit | undefined) => {
+  const { method, params } = jsonRecord(bodyText(init));
+  if (!Array.isArray(params)) throw new TypeError("params must be an array");
+  const list: unknown[] = params;
+  const { to, data } = recordOf(list[0]);
+  const tag = list[1];
+  if (typeof method !== "string" || typeof to !== "string" || typeof data !== "string" || typeof tag !== "string") {
+    throw new TypeError("not an eth_call");
+  }
+  return { method, params: list, to, data, tag };
+};
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -54,15 +70,16 @@ beforeEach(() => {
   chains = new Map();
   rounds = [{ answer: 2_000n * 10n ** 8n, updatedAt: NOW - 600 }];
   calls = [];
-  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-    const url = String(input);
-    const { method, params } = JSON.parse(String(init?.body)) as { method: string; params: unknown[] };
+  feedGarbage = false;
+  mockFetch(async (input, init) => {
+    const url = urlOf(input);
+    const { method, params, to, data, tag } = ethCallOf(init);
     calls.push({ url, method, params, headers: new Headers(init?.headers) });
-    const [{ to, data }, tag] = params as [{ to: string; data: string }, string];
     expect(method).toBe("eth_call");
     expect(tag).toBe("latest");
 
     if (url === "http://feed.test") {
+      if (feedGarbage) return ok("0x1234");
       if (data === LATEST_ROUND_DATA_SELECTOR) return roundResult(BigInt(rounds.length));
       expect(data.slice(0, 10)).toBe(GET_ROUND_DATA_SELECTOR);
       const id = BigInt(`0x${data.slice(10)}`);
@@ -87,11 +104,11 @@ beforeEach(() => {
     }
     if (chain.broken === "short") result = result.slice(0, -64);
     return ok(result);
-  }) as typeof globalThis.fetch;
+  });
 });
 
 afterEach(() => {
-  globalThis.fetch = originalFetch;
+  mock.restore();
 });
 
 /** A fake chain at `url`, and its contract entry. */
@@ -188,20 +205,21 @@ describe("ChainPayments.find", () => {
     const headers = calls[0]!.headers;
     expect(headers.get("user-agent")).toBe("zxstim-rpc/1.0");
     expect(headers.get("content-type")).toBe("application/json");
-    expect([...headers.keys()].sort()).toEqual(["content-type", "user-agent"]);
+    expect([...headers.keys()].toSorted()).toEqual(["content-type", "user-agent"]);
   });
 });
 
-describe("ChainPayments.ethUsdAt", () => {
-  const feedCalls = () => chainCalls("http://feed.test");
-  /** `count` rounds an hour apart, the last one 10 minutes ago; price = 1000 + i dollars. */
-  const hourly = (count: number) => {
-    rounds = Array.from({ length: count }, (_, i) => ({
-      answer: BigInt(1_000 + i) * 10n ** 8n,
-      updatedAt: NOW - 600 - (count - 1 - i) * 3_600,
-    }));
-  };
+const feedCalls = () => chainCalls("http://feed.test");
 
+/** `count` rounds an hour apart, the last one 10 minutes ago; price = 1000 + i dollars. */
+const hourly = (count: number) => {
+  rounds = Array.from({ length: count }, (_, i) => ({
+    answer: BigInt(1_000 + i) * 10n ** 8n,
+    updatedAt: NOW - 600 - (count - 1 - i) * 3_600,
+  }));
+};
+
+describe("ChainPayments.ethUsdAt", () => {
   test("no update since the payment: the latest round, in one call", async () => {
     hourly(50);
     expect(await reader([]).ethUsdAt(NOW - 60)).toBe(1_049n * 10n ** 8n);
@@ -253,16 +271,14 @@ describe("ChainPayments.ethUsdAt", () => {
 
   test("a non-positive price, a broken feed or a missing round → BillingUnavailableError", async () => {
     rounds = [{ answer: 0n, updatedAt: NOW - 60 }];
-    await expect(reader([]).ethUsdAt(NOW)).rejects.toBeInstanceOf(BillingUnavailableError);
+    await expectRejection(reader([]).ethUsdAt(NOW), BillingUnavailableError);
 
     hourly(3);
     rounds[1] = { answer: 1n, updatedAt: 0 }; // a round that doesn't exist
-    await expect(reader([]).ethUsdAt(rounds[0]!.updatedAt + 10)).rejects.toBeInstanceOf(
-      BillingUnavailableError
-    );
+    await expectRejection(reader([]).ethUsdAt(rounds[0]!.updatedAt + 10), BillingUnavailableError);
 
-    globalThis.fetch = (async () => ok("0x1234")) as unknown as typeof globalThis.fetch;
-    await expect(reader([]).ethUsdAt(NOW)).rejects.toBeInstanceOf(BillingUnavailableError);
+    feedGarbage = true;
+    await expectRejection(reader([]).ethUsdAt(NOW), BillingUnavailableError);
   });
 
   test("ETH is token address(0)", () => {

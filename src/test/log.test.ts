@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { BillingUnavailableError, InsufficientCreditsError } from "../lib/billing/errors";
 import { captureLog, count, flushSummary, logError, logStarted, unexpectedError } from "../lib/log";
 import { RateLimiterUnavailableError } from "../lib/redis-rate-limit";
+import { jsonRecord, recordOf, stringsOf } from "./fakes";
 
 // Things that must never reach the log.
 const KEY = "22".repeat(32);
@@ -27,7 +28,16 @@ beforeEach(() => {
 
 afterEach(() => restore());
 
-const parsed = () => lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+const parsed = () => lines.map(jsonRecord);
+
+/** Throws and logs the same kind of error each time (same place, same frame). */
+const failTheSameWay = () => {
+  try {
+    throw new RangeError(`bad ${KEY}`);
+  } catch (error) {
+    logError("scan.background", error);
+  }
+};
 const expectNothingPrivate = () => {
   const all = lines.join("\n");
   for (const value of PRIVATE) expect(all).not.toContain(value);
@@ -43,8 +53,8 @@ describe("errors", () => {
 
     const [line] = parsed();
     expect(line).toMatchObject({ event: "error", where: "rpc.keyless", error: "TypeError", code: "ECONNREFUSED" });
-    expect(Object.keys(line!).sort()).toEqual(["code", "error", "event", "stack", "where"]);
-    const stack = line!.stack as string[];
+    expect(Object.keys(line!).toSorted()).toEqual(["code", "error", "event", "stack", "where"]);
+    const stack = stringsOf(line!.stack);
     expect(stack.length).toBeGreaterThan(0);
     expect(stack.length).toBeLessThanOrEqual(8);
     for (const frame of stack) expect(frame.startsWith("at ")).toBe(true);
@@ -62,16 +72,9 @@ describe("errors", () => {
   });
 
   test("each kind of error is written once per window; repeats are counted", () => {
-    const fail = () => {
-      try {
-        throw new RangeError(`bad ${KEY}`);
-      } catch (error) {
-        logError("scan.background", error);
-      }
-    };
-    fail();
-    fail();
-    fail();
+    failTheSameWay();
+    failTheSameWay();
+    failTheSameWay();
     expect(parsed().filter((l) => l.event === "error")).toHaveLength(1);
 
     flushSummary();
@@ -80,7 +83,7 @@ describe("errors", () => {
       counts: { "error.repeated.scan.background": 2 },
     });
     // A new window logs it again.
-    fail();
+    failTheSameWay();
     expect(parsed().filter((l) => l.event === "error")).toHaveLength(2);
   });
 
@@ -90,9 +93,8 @@ describe("errors", () => {
     logError("rpc", new InsufficientCreditsError());
     expect(lines).toEqual([]);
     flushSummary();
-    expect(parsed()).toEqual([
-      expect.objectContaining({ event: "summary", counts: { "failed.lease.return": 2, "failed.rpc": 1 } }),
-    ]);
+    expect(parsed()).toHaveLength(1);
+    expect(parsed()[0]).toMatchObject({ event: "summary", counts: { "failed.lease.return": 2, "failed.rpc": 1 } });
   });
 
   test("a place name that isn't a plain identifier, or non-Error throws, still log safely", () => {
@@ -123,7 +125,8 @@ describe("counts", () => {
       "rpc.upstream.base.429": 2,
       "scan.chain_failed.84532": 1,
     });
-    expect(Object.keys(line!.counts as object)).toEqual(Object.keys(line!.counts as object).sort());
+    const keys = Object.keys(recordOf(line!.counts));
+    expect(keys).toEqual(keys.toSorted());
 
     flushSummary(); // counters reset
     expect(lines).toHaveLength(1);

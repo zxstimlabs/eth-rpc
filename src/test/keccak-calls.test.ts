@@ -82,9 +82,11 @@ describe("keccak", () => {
   });
 });
 
+/** One JSON-RPC call object. */
+const call = (method: string) => ({ jsonrpc: "2.0", id: 1, method, params: [] });
+
 describe("countCalls", () => {
   const opts = { maxBatch: 3, blockedMethodPrefixes: ["debug_", "trace_"] };
-  const call = (method: string) => ({ jsonrpc: "2.0", id: 1, method, params: [] });
 
   test("one call → 1; a batch of N → N", () => {
     expect(countCalls(JSON.stringify(call("eth_chainId")), opts)).toEqual({ ok: true, calls: 1 });

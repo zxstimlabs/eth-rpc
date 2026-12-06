@@ -5,7 +5,7 @@
  * real scanner, sealing and crediting run end to end.
  */
 
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { db, migrateDb } from "../db";
 import { apiKeys } from "../db/schema";
@@ -57,12 +57,11 @@ const balance = (w: ReturnType<typeof wallet>) => request("GET", "/v1/account", 
 const paid = new Map<string, bigint>();
 let chainDown = false;
 let finds = 0;
-const originalFind = paymentSource.find;
 
 beforeAll(async () => {
   await redis.connect();
   await migrateDb();
-  paymentSource.find = async (memoFor) => {
+  spyOn(paymentSource, "find").mockImplementation(async (memoFor) => {
     finds++;
     const found: FoundPayment[] = [];
     for (let n = 0; n < 20; n++) {
@@ -73,11 +72,11 @@ beforeAll(async () => {
       }
     }
     return { found, failed: chainDown ? 1 : 0 };
-  };
+  });
 });
 
 afterAll(() => {
-  paymentSource.find = originalFind;
+  mock.restore();
 });
 
 beforeEach(async () => {
