@@ -159,17 +159,48 @@ There is no claim endpoint: paying on-chain is all the wallet does.
 
 ## Billing (prepaid credits)
 
-Mullvad-style: no email, no username, no wallet address. **An account is a 32-byte secret** that the wallet derives from its seed (BIP-85), so the seed phrase is the backup. The server only ever stores keccak256 digests:
+Mullvad-style: no email, no username, no wallet address. **An account is a 32-byte secret** that the wallet derives from a signature (below), so the wallet's key is the backup. The server only ever stores keccak256 digests:
 
 ```
 account id = keccak256("zxstim-rpc/account/v1" ‖ account_secret)
-key hash   = keccak256(api_key)                      (API keys are derived by the wallet too)
+key hash   = keccak256(api_key)                      (API keys are derived by the wallet too, below)
 view key   = keccak256("zxstim-rpc/view/v1" ‖ account_secret)
 memo       = keccak256("zxstim-rpc/pay/v2" ‖ view_key ‖ uint256(chainId) ‖ uint256(n))   (goes on-chain; n = 0, 1, … per chain)
 sealed     = view_key XOR keccak256("zxstim-rpc/seal/v1" ‖ api_key)                       (stored with each key)
 ```
 
 Only hashing and XOR, no public-key cryptography, so nothing here is weakened by quantum computers beyond Grover's square root (a 256-bit secret keeps 128 bits of security). Secrets and keys must be 32 random bytes: a key hash is stored, so a guessable key could be brute-forced from a database copy.
+
+**Deriving the account (client side; every app must do the same).** Any wallet can sign it, and the same wallet gets the same account in every app. The message is deliberately bound to no domain and no address, because several apps share the accounts. The server never sees the signature or the address.
+
+1. Sign this message with `personal_sign` (EIP-191). The lines are joined with `\n`, with no trailing newline:
+   ```
+   zxstim-rpc account
+
+   Signing this opens your prepaid RPC account. Anyone with this signature controls the account and its credits, so sign it only in a wallet or app you trust.
+
+   Version: 1
+   ```
+2. Canonical signature: `r ‖ s` with low `s` (if `s > n/2`, use `n − s`), and `v` dropped. So `v` = 27/28 or 0/1, and the high-`s` twin, all give the same account. Sign twice and refuse if the two canonical forms differ: some hardware and MPC signers aren't deterministic, and they'd lose the account on the next sign-in.
+3. `account_secret = keccak256("zxstim-rpc/secret/v1" ‖ r ‖ s)`
+4. `api_key(k) = keccak256("zxstim-rpc/key/v1" ‖ account_secret ‖ uint256(k))` for k = 0, 1, 2, … Register it with `POST /v1/account/keys`. On sign-in, a `409` "revoked" means try k + 1. To replace a key, register k + 1, then `DELETE` the old one.
+
+`‖` is `abi.encodePacked` throughout. Vectors for Anvil's first test key (`0xac09…ff80`, address `0xf39F…2266`), checked in `src/test/keccak-calls.test.ts` and ethnym-cli `test/rpc-account.test.ts`:
+
+```
+signature   0xfcea15ef6c504204654de0f03f262d9eb031df9b4912bd3f8f0f94150406ce0d26d2332d3eff5364706f13bfc730ae2caddcab46192a5538163ea418cf736c0a1b
+secret      0xab1018a91535019ecf27fe98c9a04af87ab4f8cbcc2bc1975997963545087682
+account id  0x7663da2e734c873e169df56d8b53429ca1e2e155501d2eb244f548d1c7b69ed2
+api_key(0)  0xf8045c35e936dc5f544b104abc046a7c15c285c705c982781fb6937e426ec206
+api_key(1)  0x126703df80815cbc88adc0016be1e6f442d56303b94a7f7b13a9694a2f274f0b
+view key    0xf0d4ee8c0142c343d7b75456d25cb1e9a43ee9e8983c6e4a1288e9e59f6521af
+memo, Base (8453), n = 0   0x3a750b0d0e4cb0f3706bb3f7c39a85c37842a234140c26c9fe99226cec16a084
+```
+
+What this means for users:
+- **The signature is the account.** Anyone who gets a user to sign this exact message (a phishing page, say) can take the account and its credits, though never the wallet's funds. The message says so, and the `Version` line allows a new derivation later.
+- **ECDSA wallets only.** Smart-contract wallets that sign through ERC-1271 (a Safe, for instance) and non-deterministic signers can't derive a stable account.
+- **Quantum.** The account is as safe as the wallet key that signs it. A quantum attacker who could recover that key could also derive the account, but it would already have the wallet's funds.
 
 **Paying.** The wallet calls the ownerless payment contract ([zxstimlabs/rpc-pay-contracts](https://github.com/zxstimlabs/rpc-pay-contracts)), at `0xA429f17A2402ceC6cBBec9253F0a636e2b09Bac2` on Ethereum, Base and Arbitrum, with a fresh `memo_n`: ETH (0.001 / 0.002 / 0.005 / 0.01 / 0.02 / 0.05) or stablecoins ($2 / $5 / $10 / $50 / $100: USDC on all three, USDT on Ethereum, USD₮0 on Arbitrum). Fixed amounts make payments hard to tell apart; one-time memos make them unlinkable. Funds go straight to the treasury (a Safe); the contract holds nothing and has no owner.
 
@@ -181,7 +212,7 @@ Only hashing and XOR, no public-key cryptography, so nothing here is weakened by
 - Every billed request and balance read carries the API key. When the account is out of credits, running low (below 2,000), or the wallet reads its balance, the server unseals the view key in memory, reads the account's memos on each chain (`paymentsBatch`, 20 at a time until a batch has nothing paid; one `eth_call` for most accounts), credits new payments once they're a few blocks deep, and forgets the view key. A new account's first request picks up its payment in the same request.
 - $1 = 10,000 credits: stablecoins at $1, ETH at Chainlink's ETH/USD **as of `paidAt`** (rounds walked back from the latest), so waiting for the price to rise buys nothing.
 - Scans cost upstream calls and accounts are free to create, so they're rationed: one per account per 30 s when asked (10 min in the background), 200 per client IP and 2,000 in total per UTC day (`billingConfig.scan`).
-- **`payments` has no account column**; the payment ↔ account link exists only during a scan. After a lost phone, the seed re-derives the account and its keys, and nothing was ever waiting to be claimed.
+- **`payments` has no account column**; the payment ↔ account link exists only during a scan. After a lost phone, the same wallet signs again and re-derives the account and its keys, and nothing was ever waiting to be claimed.
 - Caveat: an operator who started logging API keys could link payments while doing so (as with any server-side secret); Postgres's write-ahead log briefly holds a credit's payment row and balance update together until it's recycled.
 
 **Spending — leases.** Every credit is in exactly one place: Postgres `accounts.balance`, or a Redis *lease* (`src/lib/billing/leases.ts`):

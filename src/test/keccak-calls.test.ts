@@ -19,6 +19,8 @@ import {
 import { countCalls } from "../lib/calls";
 
 const hex = (byte: string) => parseHex32(`0x${byte.repeat(32)}`)!;
+const text = (t: string) => new TextEncoder().encode(t);
+const uint256 = (k: number) => parseHex32(k.toString(16).padStart(64, "0"))!;
 
 describe("keccak", () => {
   test("is Ethereum's Keccak-256, not NIST SHA3-256", () => {
@@ -60,6 +62,31 @@ describe("keccak", () => {
     for (const [chainId, n, memo] of vectors) {
       expect([chainId, n, memoOf(view, chainId, n) as string]).toEqual([chainId, n, memo]);
     }
+  });
+
+  // The client-side account derivation (README "Deriving the account"),
+  // shared with ethnym-cli test/rpc-account.test.ts: Anvil's first key signs
+  // the account message; the server only ever sees the results below.
+  test("account derivation vectors: signature → secret → account id, API keys, view key, memo", () => {
+    const signature =
+      "0xfcea15ef6c504204654de0f03f262d9eb031df9b4912bd3f8f0f94150406ce0d26d2332d3eff5364706f13bfc730ae2caddcab46192a5538163ea418cf736c0a1b";
+    const n = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+    const s = BigInt(`0x${signature.slice(66, 130)}`);
+    expect(s <= n / 2n).toBe(true); // already low-s, so r ‖ s is the signature without v
+    const rs = parseHex32(signature.slice(2, 66))!;
+    const ss = parseHex32(signature.slice(66, 130))!;
+
+    const secretHex = keccakHex(text("zxstim-rpc/secret/v1"), rs, ss);
+    expect(secretHex).toBe("0xab1018a91535019ecf27fe98c9a04af87ab4f8cbcc2bc1975997963545087682");
+    const secret = parseHex32(secretHex)!;
+    expect(accountIdOf(secret)).toBe("0x7663da2e734c873e169df56d8b53429ca1e2e155501d2eb244f548d1c7b69ed2");
+    expect([0, 1].map((k) => keccakHex(text("zxstim-rpc/key/v1"), secret, uint256(k)))).toEqual([
+      "0xf8045c35e936dc5f544b104abc046a7c15c285c705c982781fb6937e426ec206",
+      "0x126703df80815cbc88adc0016be1e6f442d56303b94a7f7b13a9694a2f274f0b",
+    ]);
+    const view = viewKeyOf(secret);
+    expect(`0x${bytesToHex(view)}`).toBe("0xf0d4ee8c0142c343d7b75456d25cb1e9a43ee9e8983c6e4a1288e9e59f6521af");
+    expect(memoOf(view, 8453, 0) as string).toBe("0x3a750b0d0e4cb0f3706bb3f7c39a85c37842a234140c26c9fe99226cec16a084");
   });
 
   test("sealing: only the API key it was sealed with opens it; the sealed form reveals nothing", () => {
