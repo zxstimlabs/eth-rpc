@@ -1,0 +1,156 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "options": {
+    "typeAware": true
+  },
+  "plugins": ["typescript", "unicorn", "import", "oxc"],
+  "jsPlugins": ["./tools/lint/agent-rules.js"],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error"
+  },
+  "env": {
+    "builtin": true
+  },
+  "ignorePatterns": [".agents/**", ".claude/skills/**", "drizzle/**", "build/**"],
+  "rules": {
+    "typescript/no-floating-promises": "error",
+    "typescript/no-misused-promises": "error",
+    "typescript/await-thenable": "error",
+    "typescript/no-unsafe-assignment": "error",
+    "typescript/no-unsafe-call": "error",
+    "typescript/no-unsafe-member-access": "error",
+    "typescript/no-unsafe-return": "error",
+    "typescript/no-unsafe-argument": "error",
+    "typescript/switch-exhaustiveness-check": "error",
+    "typescript/no-explicit-any": "error",
+    "typescript/no-unnecessary-type-assertion": "error",
+    "typescript/restrict-template-expressions": "error",
+    "import/no-cycle": "error",
+    "agent/no-expect-rejects": "error"
+  },
+  "overrides": [
+    {
+      "files": ["src/config/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["../*", "../**"],
+                "message": "src/config holds plain values only. Put the logic in src/lib and import the config from there."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/db/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["../lib", "../lib/**", "../modules", "../modules/**"],
+                "message": "src/db is the bottom layer. Keep the code in src/db, or pass what it needs in from the caller in src/lib."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/lib/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/modules", "**/modules/**"],
+                "message": "src/lib must not depend on src/modules. Move the shared code into src/lib and import it from the module."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/modules/rpc/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["../account", "../account/**", "**/modules/account", "**/modules/account/**"],
+                "message": "Modules don't import each other. Move the shared code to src/lib and import it from there."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/modules/account/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["../rpc", "../rpc/**", "**/modules/rpc", "**/modules/rpc/**"],
+                "message": "Modules don't import each other. Move the shared code to src/lib and import it from there."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/modules/rpc/service.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              { "name": "elysia", "message": "Services stay framework-free. Keep Elysia in this module's index.ts (the controller) and pass plain values to the service." },
+              { "name": "@elysiajs/cors", "message": "Services stay framework-free. Keep Elysia plugins in this module's index.ts (the controller)." },
+              { "name": "elysia-rate-limit", "message": "Services stay framework-free. Keep Elysia plugins in this module's index.ts (the controller)." }
+            ],
+            "patterns": [
+              {
+                "group": ["../account", "../account/**", "**/modules/account", "**/modules/account/**"],
+                "message": "Modules don't import each other. Move the shared code to src/lib and import it from there."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/modules/account/service.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              { "name": "elysia", "message": "Services stay framework-free. Keep Elysia in this module's index.ts (the controller) and pass plain values to the service." },
+              { "name": "@elysiajs/cors", "message": "Services stay framework-free. Keep Elysia plugins in this module's index.ts (the controller)." },
+              { "name": "elysia-rate-limit", "message": "Services stay framework-free. Keep Elysia plugins in this module's index.ts (the controller)." }
+            ],
+            "patterns": [
+              {
+                "group": ["../rpc", "../rpc/**", "**/modules/rpc", "**/modules/rpc/**"],
+                "message": "Modules don't import each other. Move the shared code to src/lib and import it from there."
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

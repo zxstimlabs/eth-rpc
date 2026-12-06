@@ -1,8 +1,12 @@
 {
   "name": "zxstim-rpc",
   "version": "1.0.50",
+  "type": "module",
   "scripts": {
     "test": "bun --env-file=.env.local test",
+    "lint": "oxlint --type-aware --type-check",
+    "lint:fix": "oxlint --type-aware --fix",
+    "test:lint-rules": "node --test \"tools/lint/**/*.test.js\"",
     "dev": "bun run --watch src/index.ts",
     "build": "bun build --compile --minify-whitespace --minify-syntax --sourcemap --target bun --outfile ./build/zxstim-rpc src/index.ts",
     "db:generate": "drizzle-kit generate"
@@ -17,7 +21,9 @@
   },
   "devDependencies": {
     "bun-types": "latest",
-    "drizzle-kit": "0.31.11"
+    "drizzle-kit": "0.31.11",
+    "oxlint": "1.95.0",
+    "oxlint-tsgolint": "7.0.2009"
   },
   "module": "src/index.js"
 }
