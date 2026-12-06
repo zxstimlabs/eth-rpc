@@ -116,11 +116,14 @@ The daily total exists because every route and environment shares the upstream's
 
 | Response | When |
 |---|---|
-| upstream's response | counted against the allowance |
+| upstream's response + `X-Free-Remaining` | counted against the allowance |
 | `400` | not JSON-RPC, a batch over 100 calls, or a blocked method (`debug_*`, `trace_*`) — nothing counted or forwarded |
 | `405` | not a POST |
-| `429` + `Retry-After` | the minute, the day's allowance or the day's total is used up (JSON-RPC error `-32005`); a request that doesn't fit is refused whole |
+| `429` + `Retry-After` + `X-Free-Remaining` | the minute, the day's allowance or the day's total is used up (JSON-RPC error `-32005`); a request that doesn't fit is refused whole |
+| `502` + `X-Free-Remaining` | upstream unreachable (the calls were still counted) |
 | `503` + `Retry-After` | Redis unavailable — fails closed, nothing proxied |
+
+**What's left, on every answer:** once the allowance has been checked (the upstream's response of any status, a 502, a 429 from the allowance), the response carries `X-Free-Remaining`, the exact calls this client (IP, or IPv6 /64) has left today after this request, and `X-Free-Limit`, the daily allowance (10,000). Both are CORS-exposed, so a wallet can show "8,766 of 10,000 free calls left today" without an extra request. A count kept in the wallet can't be right, since everyone on the same IP shares the bucket. The shared daily total is never reported. Responses refused before the allowance is checked (400, 404, 405, the per-request limit's 429, 503) don't carry them.
 
 On top of that, the per-request rate limit (200 requests/min per client) still applies.
 

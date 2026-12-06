@@ -137,6 +137,8 @@ describe("POST /rpc/ethereum", () => {
     );
     expect(res.status).toBe(502);
     expect((await rpcErrorOf(res)).message).toBe("upstream unavailable");
+    // The allowance was spent (1 call of 10,000), so the 502 still says what's left.
+    expect(res.headers.get("x-free-remaining")).toBe("9999");
   });
 
   test("preserves the upstream HTTP status code", async () => {
@@ -343,6 +345,26 @@ describe("free allowance (keyless)", () => {
     mock.restore();
   });
 
+  test("each answer says exactly what's left of the day's allowance, and browsers may read it", async () => {
+    const { maxBatch } = rpcConfig.calls;
+    const origin = { origin: "https://app.example.com" };
+    const first = await send(batchOf(maxBatch), origin); // 9,900 left
+    expect(first.status).toBe(200);
+    expect(first.headers.get("x-free-remaining")).toBe("9900");
+    expect(first.headers.get("x-free-limit")).toBe(String(rpcConfig.free.perDay));
+    const exposed = (first.headers.get("access-control-expose-headers") ?? "").toLowerCase();
+    expect(exposed).toContain("x-free-remaining");
+    expect(exposed).toContain("x-free-limit");
+
+    expect((await send(CALL)).headers.get("x-free-remaining")).toBe("9899"); // a call counts 1
+    expect((await send(batchOf(maxBatch - 1))).headers.get("x-free-remaining")).toBe("9800"); // a batch counts each call
+
+    // Refused by the minute (200 calls spent): nothing more is spent, and the 429 says so.
+    const limited = await send(CALL);
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("x-free-remaining")).toBe("9800");
+  });
+
   test("counts calls, not requests: two batches of 100 use up the minute", async () => {
     const { perMinute } = rpcConfig.free;
     const { maxBatch } = rpcConfig.calls;
@@ -369,6 +391,8 @@ describe("free allowance (keyless)", () => {
     ];
     for (const [name, res, status, code] of cases) {
       expect([name, res.status, (await rpcErrorOf(res)).code]).toEqual([name, status, code]);
+      // The allowance was never checked, so nothing is reported.
+      expect([name, res.headers.get("x-free-remaining")]).toEqual([name, null]);
     }
     expect(upstreamCalls).toBe(0);
     // Nothing above was spent: the whole minute is still there.
@@ -382,10 +406,12 @@ describe("free allowance (keyless)", () => {
       ["day", "daily free allowance used up; use an API key for more"],
       ["total", "free tier at capacity for today; use an API key"],
     ] as const) {
-      take.mockImplementation(async () => ({ ok: false, limit, retryAfterSec: 3600 }));
+      take.mockImplementation(async () => ({ ok: false, limit, retryAfterSec: 3600, dayRemaining: 1_234 }));
       const res = await send(CALL, { origin: "https://app.example.com" });
       expect(res.status).toBe(429);
       expect(res.headers.get("retry-after")).toBe("3600");
+      // The client's own count, never the shared daily total.
+      expect(res.headers.get("x-free-remaining")).toBe("1234");
       expect(res.headers.get("access-control-allow-origin")).toBeTruthy();
       expect(await rpcErrorOf(res)).toEqual({ code: -32005, message });
     }

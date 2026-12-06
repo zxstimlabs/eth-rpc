@@ -46,6 +46,12 @@ export const intPair = (reply: unknown): [number, number] => {
   return [int(reply[0]), int(reply[1])];
 };
 
+/** A three-integer array (a Lua script's `{a, b, c}`). */
+export const intTriple = (reply: unknown): [number, number, number] => {
+  if (!Array.isArray(reply) || reply.length !== 3) throw new RedisReplyError();
+  return [int(reply[0]), int(reply[1]), int(reply[2])];
+};
+
 /** SCAN's reply: the next cursor (kept as a string: cursors are 64-bit) and a page of keys. */
 export const scanPage = (reply: unknown): [string, string[]] => {
   if (!Array.isArray(reply) || reply.length !== 2) throw new RedisReplyError();

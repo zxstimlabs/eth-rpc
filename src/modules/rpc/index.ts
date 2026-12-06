@@ -86,6 +86,17 @@ const forward = async (
   return response;
 };
 
+/**
+ * The free allowance a keyless response reports to its client: the exact
+ * calls left in the client's own bucket today, after this request, and the
+ * daily limit. Never the shared daily total, which would reveal the
+ * service's traffic.
+ */
+const freeHeaders = (dayRemaining: number): Record<string, string> => ({
+  "x-free-remaining": String(dayRemaining),
+  "x-free-limit": String(rpcConfig.free.perDay),
+});
+
 const FREE_LIMIT_MESSAGES: Record<FreeLimit, string> = {
   minute: "rate limited",
   day: "daily free allowance used up; use an API key for more",
@@ -129,7 +140,8 @@ export const rpc = new Elysia({ prefix: "/rpc" })
   //   origin: true        -> reflects Access-Control-Allow-Origin: *
   //   credentials: false  -> required when origin is `*`; the proxy does
   //                          not use cookies/auth headers anyway.
-  .use(cors({ origin: true, credentials: false }))
+  // Browsers may read the free-allowance headers.
+  .use(cors({ origin: true, credentials: false, exposeHeaders: ["x-free-remaining", "x-free-limit"] }))
   .use(
     clientRateLimit({
       max: rpcConfig.rateLimit.max,
@@ -169,16 +181,20 @@ export const rpc = new Elysia({ prefix: "/rpc" })
 
     // Throws RateLimiterUnavailableError (503) when Redis can't answer.
     const quota = await freeQuota.take(clientKey(request), counted.calls);
+    // Every answer after the allowance was checked says what's left of it,
+    // so a wallet can show it without asking separately.
+    const free = freeHeaders(quota.dayRemaining);
     if (!quota.ok) {
       count("rpc.free.limited", quota.limit);
       return rpcError(429, -32005, FREE_LIMIT_MESSAGES[quota.limit], {
         "retry-after": String(quota.retryAfterSec),
+        ...free,
       });
     }
-    return (
-      (await forward(request, params.chain, upstream, body)) ??
-      rpcError(502, -32003, "upstream unavailable")
-    );
+    const response = await forward(request, params.chain, upstream, body);
+    if (!response) return rpcError(502, -32003, "upstream unavailable", free);
+    for (const [name, value] of Object.entries(free)) response.headers.set(name, value);
+    return response;
   });
 
 // --- Billed controller -----------------------------------------------------

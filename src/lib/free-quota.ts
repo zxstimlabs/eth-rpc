@@ -20,13 +20,17 @@
 
 import type { RedisClient } from "bun";
 import { RedisRateLimitContext, runFailClosed } from "./redis-rate-limit";
-import { intPair } from "./redis-reply";
+import { intTriple } from "./redis-reply";
 
 export type FreeLimit = "minute" | "day" | "total";
 
+/**
+ * `dayRemaining`: calls left in this client's allowance for the current UTC
+ * day, after this request (the keyless route reports it as X-Free-Remaining).
+ */
 export type FreeQuotaResult =
-  | { ok: true }
-  | { ok: false; limit: FreeLimit; retryAfterSec: number };
+  | { ok: true; dayRemaining: number }
+  | { ok: false; limit: FreeLimit; retryAfterSec: number; dayRemaining: number };
 
 export type FreeQuotaOptions = {
   /** Key namespace in Redis, e.g. "zxstim-rpc:free:". */
@@ -42,22 +46,24 @@ export type FreeQuotaOptions = {
 /**
  * KEYS: client minute, client day, total day.
  * ARGV: calls, perMinute, minuteMs, perDay, totalPerDay, day ttl ms.
- * Returns {0} when spent, or {1|2|3, minute pttl} for the budget that's out.
+ * Returns {code, minute pttl, client's day count after this request}:
+ * code 0 when spent, 1|2|3 for the budget that's out (nothing spent).
  */
 const TAKE_SCRIPT = `
 local n = tonumber(ARGV[1])
+local day = tonumber(redis.call('GET', KEYS[2]) or '0')
 if tonumber(redis.call('GET', KEYS[1]) or '0') + n > tonumber(ARGV[2]) then
-  return {1, redis.call('PTTL', KEYS[1])}
+  return {1, redis.call('PTTL', KEYS[1]), day}
 end
-if tonumber(redis.call('GET', KEYS[2]) or '0') + n > tonumber(ARGV[4]) then return {2, 0} end
-if tonumber(redis.call('GET', KEYS[3]) or '0') + n > tonumber(ARGV[5]) then return {3, 0} end
+if day + n > tonumber(ARGV[4]) then return {2, 0, day} end
+if tonumber(redis.call('GET', KEYS[3]) or '0') + n > tonumber(ARGV[5]) then return {3, 0, day} end
 redis.call('INCRBY', KEYS[1], n)
 if redis.call('PTTL', KEYS[1]) < 0 then redis.call('PEXPIRE', KEYS[1], ARGV[3]) end
 for i = 2, 3 do
   redis.call('INCRBY', KEYS[i], n)
   if redis.call('PTTL', KEYS[i]) < 0 then redis.call('PEXPIRE', KEYS[i], ARGV[6]) end
 end
-return {0, 0}
+return {0, 0, day + n}
 `;
 
 const LIMITS: Record<number, FreeLimit> = { 1: "minute", 2: "day", 3: "total" };
@@ -80,12 +86,12 @@ export class FreeQuota {
     const { prefix, perMinute, perDay, totalPerDay, minuteMs } = this.options;
     const day = new Date(now).toISOString().slice(0, 10); // UTC date
     const msToMidnight = DAY_MS - (now % DAY_MS);
-    const [code, minuteTtl] = await runFailClosed(
+    const [code, minuteTtl, dayCount] = await runFailClosed(
       this.client,
       this.options.timeoutMs,
       this.reconnect,
       async () =>
-        intPair(await this.client.send("EVAL", [
+        intTriple(await this.client.send("EVAL", [
           TAKE_SCRIPT,
           "3",
           `${prefix}min:${client}`,
@@ -102,10 +108,11 @@ export class FreeQuota {
         ]))
     );
 
+    const dayRemaining = Math.max(0, perDay - dayCount);
     const limit = LIMITS[code];
-    if (!limit) return { ok: true };
+    if (!limit) return { ok: true, dayRemaining };
     const retryMs = limit === "minute" ? (minuteTtl > 0 ? minuteTtl : minuteMs) : msToMidnight;
-    return { ok: false, limit, retryAfterSec: Math.max(1, Math.ceil(retryMs / 1000)) };
+    return { ok: false, limit, retryAfterSec: Math.max(1, Math.ceil(retryMs / 1000)), dayRemaining };
   }
 
   /** Delete every counter (tests). */

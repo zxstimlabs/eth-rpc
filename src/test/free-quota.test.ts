@@ -42,7 +42,7 @@ afterAll(async () => {
 describe("FreeQuota", () => {
   test("counts calls; a request that doesn't fit spends nothing", async () => {
     const quota = makeQuota("minute");
-    expect(await quota.take("a", 3)).toEqual({ ok: true });
+    expect(await quota.take("a", 3)).toMatchObject({ ok: true });
 
     const refused = await quota.take("a", 3); // 6 > 5 a minute
     expect(refused.ok).toBe(false);
@@ -51,38 +51,48 @@ describe("FreeQuota", () => {
     expect(refused.retryAfterSec).toBeGreaterThanOrEqual(59);
     expect(refused.retryAfterSec).toBeLessThanOrEqual(60);
 
-    expect(await quota.take("a", 2)).toEqual({ ok: true }); // exactly 5
+    expect(await quota.take("a", 2)).toMatchObject({ ok: true }); // exactly 5
     expect((await quota.take("a", 1)).ok).toBe(false);
-    expect(await quota.take("b", 5)).toEqual({ ok: true }); // separate client
+    expect(await quota.take("b", 5)).toMatchObject({ ok: true }); // separate client
+  });
+
+  test("reports the client's remaining daily allowance, after this request, refused or not", async () => {
+    const quota = makeQuota("remaining", { perMinute: 5, perDay: 8 });
+    expect(await quota.take("a", 3, LATE)).toEqual({ ok: true, dayRemaining: 5 });
+    // Refused by the minute: nothing spent, still 5 left today.
+    expect(await quota.take("a", 3, LATE)).toMatchObject({ ok: false, limit: "minute", dayRemaining: 5 });
+    expect(await quota.take("a", 2, LATE)).toEqual({ ok: true, dayRemaining: 3 });
+    expect(await quota.take("b", 1, LATE)).toEqual({ ok: true, dayRemaining: 7 }); // per client
+    expect(await quota.take("b", 1, NEXT_DAY)).toEqual({ ok: true, dayRemaining: 7 }); // a new day: b's 1 is forgotten
   });
 
   test("the minute window resets", async () => {
     const quota = makeQuota("window", { minuteMs: 150 });
-    expect(await quota.take("a", 5)).toEqual({ ok: true });
+    expect(await quota.take("a", 5)).toMatchObject({ ok: true });
     expect((await quota.take("a", 1)).ok).toBe(false);
     await Bun.sleep(250);
-    expect(await quota.take("a", 1)).toEqual({ ok: true });
+    expect(await quota.take("a", 1)).toMatchObject({ ok: true });
   });
 
   test("the daily allowance holds across minutes and resets at UTC midnight", async () => {
     const quota = makeQuota("day", { minuteMs: 100 });
-    expect(await quota.take("a", 5, LATE)).toEqual({ ok: true });
+    expect(await quota.take("a", 5, LATE)).toMatchObject({ ok: true });
     await Bun.sleep(150);
-    expect(await quota.take("a", 3, LATE)).toEqual({ ok: true }); // 8 = perDay
+    expect(await quota.take("a", 3, LATE)).toMatchObject({ ok: true }); // 8 = perDay
     await Bun.sleep(150);
-    expect(await quota.take("a", 1, LATE)).toEqual({ ok: false, limit: "day", retryAfterSec: 60 });
-    expect(await quota.take("b", 1, LATE)).toEqual({ ok: true }); // other clients unaffected
-    expect(await quota.take("a", 5, NEXT_DAY)).toEqual({ ok: true }); // a new day
+    expect(await quota.take("a", 1, LATE)).toMatchObject({ ok: false, limit: "day", retryAfterSec: 60 });
+    expect(await quota.take("b", 1, LATE)).toMatchObject({ ok: true }); // other clients unaffected
+    expect(await quota.take("a", 5, NEXT_DAY)).toMatchObject({ ok: true }); // a new day
   });
 
   test("the daily total caps every client together", async () => {
     const quota = makeQuota("total");
-    expect(await quota.take("a", 5, LATE)).toEqual({ ok: true });
-    expect(await quota.take("b", 5, LATE)).toEqual({ ok: true });
-    expect(await quota.take("c", 3, LATE)).toEqual({ ok: false, limit: "total", retryAfterSec: 60 });
-    expect(await quota.take("c", 2, LATE)).toEqual({ ok: true }); // exactly 12
+    expect(await quota.take("a", 5, LATE)).toMatchObject({ ok: true });
+    expect(await quota.take("b", 5, LATE)).toMatchObject({ ok: true });
+    expect(await quota.take("c", 3, LATE)).toMatchObject({ ok: false, limit: "total", retryAfterSec: 60 });
+    expect(await quota.take("c", 2, LATE)).toMatchObject({ ok: true }); // exactly 12
     expect((await quota.take("d", 1, LATE)).ok).toBe(false);
-    expect(await quota.take("d", 1, NEXT_DAY)).toEqual({ ok: true });
+    expect(await quota.take("d", 1, NEXT_DAY)).toMatchObject({ ok: true });
   });
 
   test("every counter expires: minute keys with the window, day keys after midnight", async () => {
