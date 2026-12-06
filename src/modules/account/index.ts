@@ -15,8 +15,8 @@
 
 import { Elysia, t } from "elysia";
 import { cors } from "@elysiajs/cors";
-import { rateLimit } from "elysia-rate-limit";
-import { clientIp, getListeningServer, hashClientIp } from "../../lib/client-id";
+import { clientKey } from "../../lib/client-id";
+import { clientRateLimit } from "../../lib/rate-limit";
 import { redis } from "../../lib/redis";
 import {
   RateLimiterUnavailableError,
@@ -30,13 +30,7 @@ import type { RegisterOutcome } from "../../lib/billing/accounts";
 import * as AccountService from "./service";
 import { credential } from "./service";
 
-const TRUST_PROXY = process.env.TRUST_PROXY === "1";
 
-/** Salted hash of the client IP (rate limits and scan rationing), never the IP. */
-const clientKey = (request: Request, server: Parameters<typeof clientIp>[1]) => {
-  const ip = clientIp(request, server, TRUST_PROXY);
-  return ip ? hashClientIp(ip) : "";
-};
 
 const hex32 = t.String({ pattern: "^(0x|0X)?[0-9a-fA-F]{64}$" });
 
@@ -61,14 +55,10 @@ export const accountRateLimitStore = new RedisRateLimitContext(redis, {
 export const account = new Elysia({ prefix: "/v1" })
   .use(cors({ origin: true, credentials: false }))
   .use(
-    rateLimit({
+    clientRateLimit({
       max: billingConfig.accountRateLimit.max,
-      duration: billingConfig.accountRateLimit.durationMs,
-      scoping: "scoped",
-      countFailedRequest: true,
-      context: accountRateLimitStore,
-      injectServer: getListeningServer,
-      generator: clientKey,
+      durationMs: billingConfig.accountRateLimit.durationMs,
+      store: accountRateLimitStore,
     })
   )
   .onError(({ error, set }) => {
@@ -128,7 +118,7 @@ export const account = new Elysia({ prefix: "/v1" })
     const { credits, scan } = await AccountService.balance(
       accountId,
       key,
-      clientKey(request, getListeningServer())
+      clientKey(request)
     );
     // A chain that couldn't be read may hold a payment not credited yet:
     // say so (retry) rather than show a balance that may be short.

@@ -63,6 +63,29 @@ const rules = {
     },
   },
 
+  // Happened twice: a bare rateLimit() keyed every client into one "" bucket
+  // (a sub-app can't see its server), in the original code and again after
+  // the Redis rewrite (fixed in 6502440). clientRateLimit() owns the key.
+  "no-bare-rate-limit": {
+    create(context) {
+      const allowed = context.filename.replaceAll("\\", "/").endsWith("/src/lib/rate-limit.ts");
+      return {
+        ImportDeclaration(node) {
+          if (allowed || node.source.value !== "elysia-rate-limit" || node.importKind === "type") return;
+          const valueSpecifiers = node.specifiers.filter(
+            (specifier) => !("importKind" in specifier && specifier.importKind === "type")
+          );
+          if (node.specifiers.length > 0 && valueSpecifiers.length === 0) return;
+          context.report({
+            node,
+            message:
+              "Don't build rate limiters with elysia-rate-limit directly: a bare rateLimit() put every client in one bucket (twice). Use clientRateLimit() from src/lib/rate-limit.ts.",
+          });
+        },
+      };
+    },
+  },
+
   // Template (copy, rename, uncomment, then add its RuleTester suite):
   //
   // "no-fetch-in-services": {

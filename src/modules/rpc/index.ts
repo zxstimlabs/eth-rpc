@@ -24,12 +24,8 @@
 
 import { Elysia } from "elysia";
 import { cors } from "@elysiajs/cors";
-import { rateLimit } from "elysia-rate-limit";
-import {
-  clientIp,
-  getListeningServer,
-  hashClientIp,
-} from "../../lib/client-id";
+import { clientKey } from "../../lib/client-id";
+import { clientRateLimit } from "../../lib/rate-limit";
 import { redis } from "../../lib/redis";
 import {
   RateLimiterUnavailableError,
@@ -55,27 +51,6 @@ import * as RpcService from "./service";
 
 // Upstreams (chain path → provider URL) live in lib/upstreams.ts; both the
 // keyless and the billed route pick up every chain listed there.
-
-/**
- * `TRUST_PROXY=1` → take the client IP from `X-Real-IP` (set by our nginx).
- * Only safe when the app is reachable solely through that proxy — see
- * `clientIp()`. deploy/compose.yaml sets it; the port is bound to 127.0.0.1.
- */
-const TRUST_PROXY = process.env.TRUST_PROXY === "1";
-
-/**
- * Rate-limit key: a salted hash of the client IP, never the raw IP.
- * Replaces the plugin's default, which (a) keys on the raw IP and (b)
- * `console.warn`s when IP detection fails (we want zero logs). Behind
- * nginx + Docker the TCP peer is the proxy, so with TRUST_PROXY the
- * nginx-set `X-Real-IP` is used instead (see clientIp). Empty string still
- * works as a key: all unidentifiable clients share one bucket, which is
- * safe (they self-throttle together).
- */
-const clientKey = (request: Request, server: Parameters<typeof clientIp>[1]) => {
-  const ip = clientIp(request, server, TRUST_PROXY);
-  return ip ? hashClientIp(ip) : "";
-};
 
 /** A JSON-RPC-shaped error response (wallets show `error.message`). */
 const rpcError = (
@@ -156,30 +131,10 @@ export const rpc = new Elysia({ prefix: "/rpc" })
   //                          not use cookies/auth headers anyway.
   .use(cors({ origin: true, credentials: false }))
   .use(
-    rateLimit({
+    clientRateLimit({
       max: rpcConfig.rateLimit.max,
-      duration: rpcConfig.rateLimit.durationMs,
-
-      // "scoped" confines the limiter to this Elysia instance and its
-      // descendants. Without this override the plugin defaults to
-      // "global" and would also throttle unrelated routes (e.g. `/`).
-      scoping: "scoped",
-
-      // Count 4xx/5xx as well. Otherwise an attacker could spam requests
-      // that deliberately trigger upstream errors and get unlimited
-      // throughput for free.
-      countFailedRequest: true,
-
-      // Counts in Redis instead of the plugin's in-process LRU.
-      context: rpcRateLimitStore,
-
-      // The plugin looks up the server on the app it's mounted on — this
-      // sub-app, which has none (only the root app that calls .listen()
-      // does). Without this, every client got the same "" key: one shared
-      // bucket for everyone. src/index.ts registers the real server.
-      injectServer: getListeningServer,
-
-      generator: clientKey,
+      durationMs: rpcConfig.rateLimit.durationMs,
+      store: rpcRateLimitStore,
     })
   )
   // Fail closed: when the limiter can't reach Redis, refuse with a 503
@@ -213,7 +168,7 @@ export const rpc = new Elysia({ prefix: "/rpc" })
     if (!counted.ok) return rpcError(400, counted.code, counted.message);
 
     // Throws RateLimiterUnavailableError (503) when Redis can't answer.
-    const quota = await freeQuota.take(clientKey(request, getListeningServer()), counted.calls);
+    const quota = await freeQuota.take(clientKey(request), counted.calls);
     if (!quota.ok) {
       count("rpc.free.limited", quota.limit);
       return rpcError(429, -32005, FREE_LIMIT_MESSAGES[quota.limit], {
@@ -253,16 +208,12 @@ export const rpcKeyed = new Elysia({ prefix: "/rpc" })
   // Same ordering rule as above. Browsers may read the balance header.
   .use(cors({ origin: true, credentials: false, exposeHeaders: ["x-credits-remaining"] }))
   .use(
-    rateLimit({
+    // Per IP, not per key: a per-key bucket would let anyone mint fresh
+    // random keys for fresh buckets. Credits already meter each key.
+    clientRateLimit({
       max: rpcConfig.keyedRateLimit.max,
-      duration: rpcConfig.keyedRateLimit.durationMs,
-      scoping: "scoped",
-      countFailedRequest: true,
-      context: rpcKeyedRateLimitStore,
-      injectServer: getListeningServer,
-      // Per IP, not per key: a per-key bucket would let anyone mint fresh
-      // random keys for fresh buckets. Credits already meter each key.
-      generator: clientKey,
+      durationMs: rpcConfig.keyedRateLimit.durationMs,
+      store: rpcKeyedRateLimitStore,
     })
   )
   .onError(({ error, set }) => {
@@ -306,7 +257,7 @@ export const rpcKeyed = new Elysia({ prefix: "/rpc" })
     if (!counted.ok) return rpcError(400, counted.code, counted.message);
 
     // Throws InsufficientCreditsError (402) / BillingUnavailableError (503).
-    const client = clientKey(request, getListeningServer());
+    const client = clientKey(request);
     const spent = await spendOrScan(accountId, key, client, counted.calls);
     if (spent.lease + spent.balance < billingConfig.scan.lowBalance) {
       // Running low: look for new payments off the request path, so a

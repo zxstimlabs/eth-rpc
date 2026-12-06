@@ -118,3 +118,22 @@ export const setListeningServer = (server: AppServer | null | undefined): void =
   listeningServer = server ?? null;
 };
 export const getListeningServer = (): AppServer | null => listeningServer;
+
+/**
+ * `TRUST_PROXY=1` → the client IP comes from nginx's `X-Real-IP`
+ * (deploy/compose.yaml sets it; safe only because the app port is bound to
+ * 127.0.0.1). Read once at module load, like the other env vars.
+ */
+const TRUST_PROXY = process.env.TRUST_PROXY === "1";
+
+/**
+ * The key every per-client limit uses (rate limits, the free allowance, scan
+ * rationing): a salted hash of the client's IP bucket, never the IP. It
+ * always asks the registered listening server, because a sub-app's own
+ * server is null — that put every client in one bucket, twice. Clients
+ * whose IP can't be determined share the "" key.
+ */
+export const clientKey = (request: Request): string => {
+  const ip = clientIp(request, getListeningServer(), TRUST_PROXY);
+  return ip ? hashClientIp(ip) : "";
+};

@@ -27,6 +27,9 @@ const ruleTester = new RuleTester({ languageOptions: { parserOptions: { lang: "t
 const REJECTS =
   "Don't use expect(...).rejects: bun-types types it as synchronous, so a missing await goes unnoticed. Use await expectRejection(promise, ErrorClass) from src/test/expect.ts.";
 
+const BARE_RATE_LIMIT =
+  "Don't build rate limiters with elysia-rate-limit directly: a bare rateLimit() put every client in one bucket (twice). Use clientRateLimit() from src/lib/rate-limit.ts.";
+
 /** @type {Record<string, Parameters<RuleTester["run"]>[2]>} Rule name → its valid and invalid cases. */
 const suites = {
   "no-expect-rejects": {
@@ -50,6 +53,31 @@ const suites = {
       {
         code: "await expect(p).not.rejects.toThrow();",
         errors: [{ message: REJECTS }],
+      },
+    ],
+  },
+  "no-bare-rate-limit": {
+    valid: [
+      { code: 'import { rateLimit } from "elysia-rate-limit";', filename: "/repo/src/lib/rate-limit.ts" },
+      { code: 'import type { Context, Options } from "elysia-rate-limit";', filename: "/repo/src/lib/redis-rate-limit.ts" },
+      { code: 'import { type Context } from "elysia-rate-limit";', filename: "/repo/src/lib/redis-rate-limit.ts" },
+      { code: 'import { clientRateLimit } from "../../lib/rate-limit";', filename: "/repo/src/modules/rpc/index.ts" },
+    ],
+    invalid: [
+      {
+        code: 'import { rateLimit } from "elysia-rate-limit";',
+        filename: "/repo/src/modules/rpc/index.ts",
+        errors: [{ message: BARE_RATE_LIMIT }],
+      },
+      {
+        code: 'import * as rl from "elysia-rate-limit";',
+        filename: "/repo/src/modules/account/index.ts",
+        errors: [{ message: BARE_RATE_LIMIT }],
+      },
+      {
+        code: 'import { rateLimit, type Context } from "elysia-rate-limit";',
+        filename: "/repo/src/lib/other.ts",
+        errors: [{ message: BARE_RATE_LIMIT }],
       },
     ],
   },

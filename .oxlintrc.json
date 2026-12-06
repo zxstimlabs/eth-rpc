@@ -27,7 +27,8 @@
     "typescript/no-unnecessary-type-assertion": "error",
     "typescript/restrict-template-expressions": "error",
     "import/no-cycle": "error",
-    "agent/no-expect-rejects": "error"
+    "agent/no-expect-rejects": "error",
+    "agent/no-bare-rate-limit": "error"
   },
   "overrides": [
     {
