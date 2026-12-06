@@ -1,14 +1,17 @@
 /**
  * Tests for the billed route `/rpc/{chain}/{key}` (rpcKeyed). Real Redis
- * and Postgres; `globalThis.fetch` is mocked, so no upstream is contacted.
+ * and Postgres; `globalThis.fetch` is mocked, so no upstream is contacted,
+ * and the credit scanner is stubbed (it's tested in billing-scanner.test.ts).
  * Each test uses a fresh account with its own credits.
  */
 
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { migrateDb } from "../db";
 import { redis } from "../lib/redis";
-import { accountStore, leaseStore } from "../lib/billing";
+import { accountStore, creditScanner, leaseStore } from "../lib/billing";
 import { BillingUnavailableError } from "../lib/billing/errors";
+import type { ScanMode, ScanOutcome } from "../lib/billing/scanner";
+import { billingConfig } from "../config/billing";
 import { accountIdOf, keyHashOf, parseHex32 } from "../lib/keccak";
 import { rpcKeyed, rpcKeyedRateLimitStore } from "../modules/rpc";
 import { randomHex32, setBalance } from "./helpers";
@@ -17,7 +20,7 @@ import { randomHex32, setBalance } from "./helpers";
 const paidKey = async (credits: number) => {
   const accountId = accountIdOf(parseHex32(randomHex32())!);
   const key = randomHex32();
-  await accountStore.registerKey(accountId, keyHashOf(parseHex32(key)!));
+  await accountStore.registerKey(accountId, keyHashOf(parseHex32(key)!), randomHex32());
   await setBalance(accountId, credits);
   return { key: key.slice(2), accountId };
 };
@@ -38,6 +41,12 @@ const remaining = (res: Response) => Number(res.headers.get("x-credits-remaining
 const originalFetch = globalThis.fetch;
 let upstream: { calls: number; status: number; throws: boolean; lastBody: string | null };
 
+// The scanner, stubbed: records each scan and answers `scanResult` (which
+// may credit the account first, like a real scan finding a payment).
+const originalScan = creditScanner.scan;
+let scans: { accountId: string; mode: ScanMode }[];
+let scanResult: (accountId: string) => Promise<ScanOutcome>;
+
 beforeAll(async () => {
   await redis.connect();
   await migrateDb();
@@ -45,6 +54,12 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await rpcKeyedRateLimitStore.reset();
+  scans = [];
+  scanResult = async () => ({ status: "scanned", credited: 0, failed: 0 });
+  creditScanner.scan = async (accountId, _key, _client, mode) => {
+    scans.push({ accountId, mode });
+    return scanResult(accountId);
+  };
   upstream = { calls: 0, status: 200, throws: false, lastBody: null };
   globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
     upstream.calls++;
@@ -59,6 +74,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  creditScanner.scan = originalScan;
 });
 
 describe("POST /rpc/{chain}/{key}", () => {
@@ -178,5 +194,55 @@ describe("POST /rpc/{chain}/{key}", () => {
     expect((res.headers.get("access-control-expose-headers") ?? "").toLowerCase()).toContain(
       "x-credits-remaining"
     );
+  });
+
+  test("out of credits: looks for on-chain payments first, then 402 if there are none", async () => {
+    const { key, accountId } = await paidKey(0);
+    const res = await post(`/rpc/ethereum/${key}`, call());
+    expect(res.status).toBe(402);
+    expect(scans).toEqual([{ accountId, mode: "asked" }]);
+    expect(upstream.calls).toBe(0);
+  });
+
+  test("out of credits, but the wallet paid on-chain: the scan credits it and the call goes through", async () => {
+    const { key, accountId } = await paidKey(0);
+    scanResult = async (id) => {
+      await setBalance(id, 50_000);
+      await leaseStore.noteCredited(id, 50_000);
+      return { status: "scanned", credited: 50_000, failed: 0 };
+    };
+    const res = await post(`/rpc/ethereum/${key}`, call());
+    expect(res.status).toBe(200);
+    expect(remaining(res)).toBe(49_999);
+    expect(scans.map((s) => s.accountId)).toEqual([accountId]);
+  });
+
+  test("out of credits and the scan couldn't look (chain down, or rationed) → 503, not 402", async () => {
+    for (const outcome of [
+      { status: "scanned", credited: 0, failed: 1 },
+      { status: "rationed" },
+    ] as ScanOutcome[]) {
+      const { key } = await paidKey(0);
+      scanResult = async () => outcome;
+      const res = await post(`/rpc/ethereum/${key}`, call());
+      expect(res.status).toBe(503);
+      expect(res.headers.get("retry-after")).toBe("5");
+    }
+    // Scanned moments ago: the 402 stands.
+    const { key } = await paidKey(0);
+    scanResult = async () => ({ status: "recent" });
+    expect((await post(`/rpc/ethereum/${key}`, call())).status).toBe(402);
+  });
+
+  test("running low: a background scan, without holding up the call", async () => {
+    const { lowBalance } = billingConfig.scan;
+    const low = await paidKey(lowBalance);
+    expect((await post(`/rpc/ethereum/${low.key}`, call())).status).toBe(200);
+    expect(scans).toEqual([{ accountId: low.accountId, mode: "background" }]);
+
+    scans = [];
+    const plenty = await paidKey(lowBalance + 10);
+    expect((await post(`/rpc/ethereum/${plenty.key}`, call())).status).toBe(200);
+    expect(scans).toEqual([]);
   });
 });

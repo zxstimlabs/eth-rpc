@@ -5,7 +5,7 @@
  * `DATABASE_URL` is required and read once at module load, like every other
  * env var: a missing value means the server refuses to start.
  *
- * Postgres is touched only off the hot path (claims, key registration,
+ * Postgres is touched only off the hot path (crediting, key registration,
  * lease refills/returns), never once per RPC call — see lib/billing/leases.ts.
  */
 

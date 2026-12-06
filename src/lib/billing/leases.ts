@@ -14,7 +14,7 @@
  *           then Redis: lease += take. One DB write per `size` calls.
  *   return  (idle job) Redis: take the lease's remainder away; Postgres:
  *           balance += remainder, leased = 0. The rest was spent.
- *   claim   Postgres only (balance += credits); the next refill sees it.
+ *   credit  Postgres only (balance += credits); the next refill sees it.
  *
  * Credits move between the stores but always add up; there's no cache to
  * keep in sync. Redis keeps nothing on disk, so a Redis restart loses the
@@ -35,6 +35,7 @@ import {
   dbOp,
   redisOp,
 } from "./errors";
+import { logError } from "../log";
 
 /**
  * lease ≥ n → {lease after, balance snapshot}. Otherwise {-1} (refill), or
@@ -81,7 +82,7 @@ if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) 
 return 0
 `;
 
-/** After a claim: clear the `empty` marker; bump the snapshot if a lease is live. */
+/** After crediting: clear the `empty` marker; bump the snapshot if a lease is live. */
 const CREDITED_SCRIPT = `
 redis.call('DEL', KEYS[2])
 if redis.call('EXISTS', KEYS[1]) == 1 then redis.call('INCRBY', KEYS[1], ARGV[1]) end
@@ -154,7 +155,7 @@ export class LeaseStore {
       if (left >= 0) {
         if (left < this.options.lowWater && snapshot > 0) {
           // Top up before it runs dry, off the request path.
-          this.refill(accountId).catch(() => {});
+          this.refill(accountId).catch((error) => logError("lease.refill", error));
         }
         return { lease: left, balance: snapshot };
       }
@@ -247,7 +248,7 @@ export class LeaseStore {
             leased: sql`${accounts.leased} - ${moved.take}`,
           })
           .where(eq(accounts.id, accountId))
-          .catch(() => {});
+          .catch((e) => logError("lease.refill_undo", e)); // stays in `leased` until an epoch refund
         throw error;
       }
       return "added";
@@ -312,7 +313,7 @@ export class LeaseStore {
               String(now),
               accountId,
             ])
-          ).catch(() => {});
+          ).catch((e) => logError("lease.return_undo", e));
           throw error;
         }
       } finally {
@@ -342,7 +343,7 @@ export class LeaseStore {
   }
 
   /**
-   * After a claim (Postgres already credited): let the account spend again
+   * After a scan credited the account (in Postgres): let it spend again
    * right away and keep X-Credits-Remaining current. Best effort — the
    * `empty` marker expires on its own within seconds.
    */

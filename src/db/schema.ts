@@ -4,7 +4,8 @@
  *
  * Privacy: no IPs, no timestamps, no request records, and nothing links a
  * payment to an account. An account is an opaque id derived from a secret
- * only its owner holds (see lib/keccak.ts).
+ * only its owner holds; its view key (which payment memos come from) is
+ * stored only sealed with an API key the server doesn't keep (lib/keccak.ts).
  */
 
 import { sql } from "drizzle-orm";
@@ -40,7 +41,12 @@ export const accounts = pgTable(
   ]
 );
 
-/** API keys, stored only as keccak256(key). Keys are derived by the wallet. */
+/**
+ * API keys, stored only as keccak256(key). Keys are derived by the wallet.
+ * Each carries the account's view key sealed with that key: a request
+ * presenting the key can unseal it to find the account's payments; the
+ * stored value alone is random-looking.
+ */
 export const apiKeys = pgTable(
   "api_keys",
   {
@@ -48,41 +54,33 @@ export const apiKeys = pgTable(
     accountId: text("account_id")
       .notNull()
       .references(() => accounts.id),
+    /** view_key XOR keccak256("zxstim-rpc/seal/v1" ‖ api_key), 0x-hex. */
+    sealedView: text("sealed_view").notNull(),
     revoked: boolean("revoked").notNull().default(false),
   },
   (t) => [index("api_keys_account_id_idx").on(t.accountId)]
 );
 
 /**
- * On-chain payments (`Paid` events), recorded by the payment indexer with the
- * credits they're worth. Deliberately no account column: a claim marks a
- * payment `claimed` and adds its credits to the claimer's balance, and the
- * link between the two is never written down.
+ * Credited payments: one row per (chain, memo), written by the scan that
+ * credited it (RpcPay accepts each memo once per chain). The row's existence
+ * is what makes a payment credited, once. Deliberately no account column: the
+ * link between a payment and the account it credited is never written down.
  */
 export const payments = pgTable(
   "payments",
   {
     chainId: integer("chain_id").notNull(),
-    txHash: text("tx_hash").notNull(),
-    logIndex: integer("log_index").notNull(),
-    /** keccak256(payment_secret), 0x-hex — the event's indexed memo. */
+    /** The memo paid on-chain (see lib/keccak.ts), 0x-hex — the RpcPay storage key. */
     memo: text("memo").notNull(),
     /** Token address, or 0x000…000 for ETH. */
     token: text("token").notNull(),
     /** Raw on-chain amount (wei / token units). */
     amount: numeric("amount", { precision: 78, scale: 0 }).notNull(),
     credits: bigint("credits", { mode: "number" }).notNull(),
-    claimed: boolean("claimed").notNull().default(false),
   },
   (t) => [
-    primaryKey({ columns: [t.chainId, t.txHash, t.logIndex] }),
-    index("payments_memo_idx").on(t.memo),
+    primaryKey({ columns: [t.chainId, t.memo] }),
     check("payments_credits_nonnegative", sql`${t.credits} >= 0`),
   ]
 );
-
-/** Last fully processed block per chain, for the payment indexer. */
-export const indexerState = pgTable("indexer_state", {
-  chainId: integer("chain_id").primaryKey(),
-  lastBlock: bigint("last_block", { mode: "number" }).notNull(),
-});

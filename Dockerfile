@@ -23,7 +23,9 @@ COPY drizzle ./drizzle
 CMD ["bun", "test"]
 
 FROM test AS build
-RUN bun build --compile --minify-whitespace --minify-syntax --target bun \
+# --sourcemap embeds a source map, so the error log's stack frames name
+# src/… file:line instead of offsets into the bundle (the source is public).
+RUN bun build --compile --minify-whitespace --minify-syntax --sourcemap --target bun \
       --outfile /out/zxstim-rpc src/index.ts
 
 FROM gcr.io/distroless/base-debian12:nonroot AS runtime

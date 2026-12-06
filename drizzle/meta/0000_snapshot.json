@@ -1,5 +1,5 @@
 {
-  "id": "1b6a438e-b731-4b9a-a8fb-0164b3eadf32",
+  "id": "80b306fa-b420-45ce-bb31-5f0c14d3fc95",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -68,6 +68,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "sealed_view": {
+          "name": "sealed_view",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
         "revoked": {
           "name": "revoked",
           "type": "boolean",
@@ -114,49 +120,12 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.indexer_state": {
-      "name": "indexer_state",
-      "schema": "",
-      "columns": {
-        "chain_id": {
-          "name": "chain_id",
-          "type": "integer",
-          "primaryKey": true,
-          "notNull": true
-        },
-        "last_block": {
-          "name": "last_block",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.payments": {
       "name": "payments",
       "schema": "",
       "columns": {
         "chain_id": {
           "name": "chain_id",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "tx_hash": {
-          "name": "tx_hash",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "log_index": {
-          "name": "log_index",
           "type": "integer",
           "primaryKey": false,
           "notNull": true
@@ -184,40 +153,16 @@
           "type": "bigint",
           "primaryKey": false,
           "notNull": true
-        },
-        "claimed": {
-          "name": "claimed",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
         }
       },
-      "indexes": {
-        "payments_memo_idx": {
-          "name": "payments_memo_idx",
-          "columns": [
-            {
-              "expression": "memo",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
+      "indexes": {},
       "foreignKeys": {},
       "compositePrimaryKeys": {
-        "payments_chain_id_tx_hash_log_index_pk": {
-          "name": "payments_chain_id_tx_hash_log_index_pk",
+        "payments_chain_id_memo_pk": {
+          "name": "payments_chain_id_memo_pk",
           "columns": [
             "chain_id",
-            "tx_hash",
-            "log_index"
+            "memo"
           ]
         }
       },

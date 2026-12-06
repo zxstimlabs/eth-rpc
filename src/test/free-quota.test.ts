@@ -1,0 +1,119 @@
+/**
+ * Tests for FreeQuota (src/lib/free-quota.ts) against a real Redis
+ * (`REDIS_URL`), with small budgets. Each run uses its own key prefix.
+ */
+
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { RedisClient } from "bun";
+import { redis } from "../lib/redis";
+import { FreeQuota, type FreeQuotaOptions } from "../lib/free-quota";
+import { RateLimiterUnavailableError } from "../lib/redis-rate-limit";
+
+const RUN = `test:${crypto.randomUUID()}:`;
+
+const makeQuota = (name: string, overrides: Partial<FreeQuotaOptions> = {}) =>
+  new FreeQuota(redis, {
+    prefix: `${RUN}${name}:`,
+    timeoutMs: 500,
+    perMinute: 5,
+    perDay: 8,
+    totalPerDay: 12,
+    minuteMs: 60_000,
+    ...overrides,
+  });
+
+/** 2026-12-06 23:59:00 UTC: one minute before the day's budgets reset. */
+const LATE = Date.UTC(2026, 11, 6, 23, 59, 0);
+const NEXT_DAY = Date.UTC(2026, 11, 7, 0, 0, 1);
+
+beforeAll(async () => {
+  await redis.connect();
+});
+
+afterAll(async () => {
+  await makeQuota("").reset();
+});
+
+describe("FreeQuota", () => {
+  test("counts calls; a request that doesn't fit spends nothing", async () => {
+    const quota = makeQuota("minute");
+    expect(await quota.take("a", 3)).toEqual({ ok: true });
+
+    const refused = await quota.take("a", 3); // 6 > 5 a minute
+    expect(refused.ok).toBe(false);
+    if (refused.ok) return;
+    expect(refused.limit).toBe("minute");
+    expect(refused.retryAfterSec).toBeGreaterThanOrEqual(59);
+    expect(refused.retryAfterSec).toBeLessThanOrEqual(60);
+
+    expect(await quota.take("a", 2)).toEqual({ ok: true }); // exactly 5
+    expect((await quota.take("a", 1)).ok).toBe(false);
+    expect(await quota.take("b", 5)).toEqual({ ok: true }); // separate client
+  });
+
+  test("the minute window resets", async () => {
+    const quota = makeQuota("window", { minuteMs: 150 });
+    expect(await quota.take("a", 5)).toEqual({ ok: true });
+    expect((await quota.take("a", 1)).ok).toBe(false);
+    await Bun.sleep(250);
+    expect(await quota.take("a", 1)).toEqual({ ok: true });
+  });
+
+  test("the daily allowance holds across minutes and resets at UTC midnight", async () => {
+    const quota = makeQuota("day", { minuteMs: 100 });
+    expect(await quota.take("a", 5, LATE)).toEqual({ ok: true });
+    await Bun.sleep(150);
+    expect(await quota.take("a", 3, LATE)).toEqual({ ok: true }); // 8 = perDay
+    await Bun.sleep(150);
+    expect(await quota.take("a", 1, LATE)).toEqual({ ok: false, limit: "day", retryAfterSec: 60 });
+    expect(await quota.take("b", 1, LATE)).toEqual({ ok: true }); // other clients unaffected
+    expect(await quota.take("a", 5, NEXT_DAY)).toEqual({ ok: true }); // a new day
+  });
+
+  test("the daily total caps every client together", async () => {
+    const quota = makeQuota("total");
+    expect(await quota.take("a", 5, LATE)).toEqual({ ok: true });
+    expect(await quota.take("b", 5, LATE)).toEqual({ ok: true });
+    expect(await quota.take("c", 3, LATE)).toEqual({ ok: false, limit: "total", retryAfterSec: 60 });
+    expect(await quota.take("c", 2, LATE)).toEqual({ ok: true }); // exactly 12
+    expect((await quota.take("d", 1, LATE)).ok).toBe(false);
+    expect(await quota.take("d", 1, NEXT_DAY)).toEqual({ ok: true });
+  });
+
+  test("every counter expires: minute keys with the window, day keys after midnight", async () => {
+    const quota = makeQuota("ttl");
+    await quota.take("client-digest", 1, LATE);
+    const keys = ((await redis.send("KEYS", [`${RUN}ttl:*`])) as string[]).sort();
+    expect(keys).toEqual([
+      `${RUN}ttl:day:2026-12-06:client-digest`,
+      `${RUN}ttl:min:client-digest`,
+      `${RUN}ttl:total:2026-12-06`,
+    ]);
+    const ttl = async (key: string) => Number(await redis.send("PTTL", [key]));
+    expect(await ttl(keys[1]!)).toBeGreaterThan(59_000);
+    expect(await ttl(keys[1]!)).toBeLessThanOrEqual(60_000);
+    for (const key of [keys[0]!, keys[2]!]) {
+      // One minute to midnight, plus a minute of slack.
+      expect(await ttl(key)).toBeGreaterThan(119_000);
+      expect(await ttl(key)).toBeLessThanOrEqual(120_000);
+    }
+  });
+
+  test("fails closed: Redis not connected → RateLimiterUnavailableError", async () => {
+    const dead = new RedisClient("redis://127.0.0.1:1", {
+      autoReconnect: false,
+      enableOfflineQueue: false,
+      connectionTimeout: 200,
+    });
+    const quota = new FreeQuota(dead, {
+      prefix: RUN,
+      timeoutMs: 500,
+      perMinute: 5,
+      perDay: 8,
+      totalPerDay: 12,
+      minuteMs: 60_000,
+    });
+    await expect(quota.take("a", 1)).rejects.toBeInstanceOf(RateLimiterUnavailableError);
+    dead.close();
+  });
+});

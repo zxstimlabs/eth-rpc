@@ -2,8 +2,9 @@
  * Server-side defaults for prepaid credits (billing).
  *
  * Model: 1 credit = 1 JSON-RPC call (a batch of N costs N). Credits are
- * bought on-chain (see zxstimlabs/rpc-pay-contracts) and claimed into an
- * account with the payment's secret. Never accepted from the client.
+ * bought on-chain (see zxstimlabs/rpc-pay-contracts) by paying one of the
+ * account's memos; the server finds those payments itself (lib/billing/
+ * scanner.ts). Never accepted from the client.
  *
  * Hot path: credits are spent from a per-account *lease* in Redis, refilled
  * from the durable balance in Postgres `lease.size` credits at a time. Each
@@ -11,7 +12,90 @@
  * lease (tracked in Postgres as `accounts.leased`). See lib/billing/leases.ts.
  */
 
+/** An RpcPay contract on one chain (see `billingConfig.payments`). */
+export type PayContract = {
+  chainId: number;
+  address: string;
+  /**
+   * A payment counts once it's this many seconds old (by its block's
+   * timestamp, `paidAt`), i.e. a few blocks deep. Reorgs that deep are
+   * vanishingly rare; the `safe` tag would make users wait 2–14 minutes.
+   */
+  confirmSec: number;
+};
+
+export type PayNetwork = "mainnet" | "testnet";
+
 export const billingConfig = {
+  /** Credits per US dollar paid: 1 credit = 1 call, $1 = 10,000 calls. */
+  creditsPerUsd: 10_000,
+
+  /**
+   * Where credits are bought: one ownerless RpcPay contract per chain
+   * (zxstimlabs/rpc-pay-contracts), keyed by the chain's /rpc path name,
+   * whose upstream (lib/upstreams.ts) is used to read it. The `PAY_NETWORK`
+   * env var picks the set an environment credits: production takes mainnet
+   * payments only, so testnet ETH never buys real credits.
+   *
+   * A scan reads `paymentsBatch(memos)` from each contract (one eth_call
+   * per 20 memos per chain, no log scanning). Stablecoins (6 decimals) count
+   * at $1 per unit; ETH at the Chainlink ETH/USD price when it was paid.
+   */
+  payments: {
+    networks: {
+      // Not deployed on mainnets yet; production credits nothing until it is.
+      mainnet: {} as Record<string, PayContract>,
+      testnet: {
+        sepolia: { chainId: 11155111, address: "TODO", confirmSec: 36 }, // 3 blocks
+        "base-sepolia": { chainId: 84532, address: "TODO", confirmSec: 20 }, // 10 blocks
+        "arbitrum-sepolia": { chainId: 421614, address: "TODO", confirmSec: 5 }, // ~20 blocks
+      },
+    } satisfies Record<PayNetwork, Record<string, PayContract>>,
+    /**
+     * Chainlink ETH/USD (8 decimals) on Ethereum mainnet. ETH is the same
+     * asset on every chain, so this one feed prices ETH paid on any of them.
+     */
+    ethUsdFeed: {
+      chain: "ethereum",
+      address: "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419",
+      /**
+       * A round older than this when the payment was made means the feed
+       * had stalled; the first round after the payment is used instead (the
+       * feed's heartbeat is 1 hour).
+       */
+      maxAgeSec: 3 * 60 * 60,
+    },
+    /** Per upstream call; slower counts as unavailable (503, retry). */
+    rpcTimeoutMs: 5_000,
+  },
+
+  /**
+   * Scans: finding an account's payments. The wallet pays memo n = 0, 1, …
+   * on each chain and makes no claim call; a request carrying one of the
+   * account's API keys unseals its view key and the server reads that
+   * account's memos (lib/billing/scanner.ts). Each scan costs a few upstream
+   * calls and accounts are free to create, so scans are rationed.
+   */
+  scan: {
+    /** Memos read per `paymentsBatch` call; a batch with nothing paid ends the scan. */
+    gapLimit: 20,
+    /** At most this many batches per chain per scan (bounds one scan's cost). */
+    maxBatches: 25,
+    /**
+     * Minimum gap between scans of one account when asked (balance read,
+     * out of credits)...
+     */
+    askedGapMs: 30_000,
+    /** ...and when running low, in the background while it still has credits. */
+    backgroundGapMs: 10 * 60_000,
+    /** Below this many credits left, scan in the background. */
+    lowBalance: 2_000,
+    /** Scans per client IP per UTC day. */
+    perIpPerDay: 200,
+    /** Scans per UTC day in total (≈ 3 upstream calls each on 3 chains). */
+    totalPerDay: 2_000,
+  },
+
   /** Namespace for billing keys in Redis (leases, locks, key cache). */
   redisKeyPrefix: "zxstim-rpc:bill:",
   /** Redis must answer within this many ms, or the request fails closed (503). */
@@ -43,14 +127,7 @@ export const billingConfig = {
     unknownCacheMs: 30_000,
   },
 
-  calls: {
-    /** Largest JSON-RPC batch accepted on billed routes. */
-    maxBatch: 100,
-    /** Methods refused on billed routes (expensive upstream, not needed by wallets). */
-    blockedMethodPrefixes: ["debug_", "trace_"],
-  },
-
-  /** Per-client (IP) limit on /v1/* account and claim endpoints. */
+  /** Per-client (IP) limit on the /v1/* account endpoints. */
   accountRateLimit: {
     max: 60,
     durationMs: 60_000,

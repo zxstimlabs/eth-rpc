@@ -51,6 +51,45 @@ end
 return 0
 `;
 
+/**
+ * Run one Redis command with the fail-closed rules every limiter shares:
+ * not connected → unavailable now (and nudge a reconnect); slower than
+ * `timeoutMs` → unavailable; any error → unavailable. All of them throw
+ * `RateLimiterUnavailableError`.
+ *
+ * Bun's client reconnects on its own but stops after its retry budget, so a
+ * failed call restarts the attempt, at most once per second per caller
+ * (`reconnect` holds that caller's last attempt), driven by traffic.
+ */
+export const runFailClosed = async <T>(
+  client: RedisClient,
+  timeoutMs: number,
+  reconnect: { lastAttempt: number },
+  command: () => Promise<T>
+): Promise<T> => {
+  if (!client.connected) {
+    const now = Date.now();
+    if (now - reconnect.lastAttempt >= 1_000) {
+      reconnect.lastAttempt = now;
+      client.connect().catch(() => {});
+    }
+    throw new RateLimiterUnavailableError();
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      command(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new RateLimiterUnavailableError()), timeoutMs);
+      }),
+    ]);
+  } catch {
+    throw new RateLimiterUnavailableError();
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 export type RedisRateLimitOptions = {
   /** Key namespace, e.g. "zxstim-rpc:rl:rpc:". Keeps limiters separate. */
   prefix: string;
@@ -60,7 +99,7 @@ export type RedisRateLimitOptions = {
 
 export class RedisRateLimitContext implements Context {
   private duration = 60_000;
-  private lastReconnectAttempt = 0;
+  private readonly reconnect = { lastAttempt: 0 };
 
   constructor(
     private readonly client: RedisClient,
@@ -123,42 +162,7 @@ export class RedisRateLimitContext implements Context {
    */
   kill(): void {}
 
-  /**
-   * Run one Redis command with the fail-closed rules: not connected →
-   * unavailable now (and nudge a reconnect); slower than `timeoutMs` →
-   * unavailable; any error → unavailable.
-   */
-  private async run<T>(command: () => Promise<T>): Promise<T> {
-    if (!this.client.connected) {
-      this.nudgeReconnect();
-      throw new RateLimiterUnavailableError();
-    }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        command(),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new RateLimiterUnavailableError()),
-            this.options.timeoutMs
-          );
-        }),
-      ]);
-    } catch {
-      throw new RateLimiterUnavailableError();
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  /**
-   * Bun's client reconnects on its own but stops after its retry budget.
-   * This restarts the attempt, at most once per second, driven by traffic.
-   */
-  private nudgeReconnect(): void {
-    const now = Date.now();
-    if (now - this.lastReconnectAttempt < 1_000) return;
-    this.lastReconnectAttempt = now;
-    this.client.connect().catch(() => {});
+  private run<T>(command: () => Promise<T>): Promise<T> {
+    return runFailClosed(this.client, this.options.timeoutMs, this.reconnect, command);
   }
 }

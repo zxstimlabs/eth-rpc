@@ -3,9 +3,10 @@
  * ---------------------
  * Mullvad-style: an account is an opaque id derived from a 32-byte secret
  * that only its owner holds (the wallet derives it from its seed). API keys
- * are derived by the wallet too and registered here only as keccak256(key),
- * so the server never sees a key until it's used, and a database dump holds
- * nothing that can be spent.
+ * are derived by the wallet too and stored here only as keccak256(key), so a
+ * database dump holds nothing that can be spent. Each key row also holds the
+ * account's view key sealed with that key (see lib/keccak.ts), which only a
+ * request presenting the key can open.
  *
  * Key lookups (one per billed request) are cached in Redis: key hash →
  * account id, and unknown hashes as "" for a short while so junk keys can't
@@ -62,12 +63,27 @@ export class AccountStore {
     return accountId || null;
   }
 
+  /** The sealed view key stored with a (non-revoked) key, or null. */
+  async sealedViewOf(keyHash: string): Promise<string | null> {
+    const [row] = await dbOp(() =>
+      this.db
+        .select({ sealedView: apiKeys.sealedView })
+        .from(apiKeys)
+        .where(and(eq(apiKeys.keyHash, keyHash), eq(apiKeys.revoked, false)))
+    );
+    return row?.sealedView ?? null;
+  }
+
   /**
    * Register a key for an account, creating the account on first use.
    * A key hash belongs to one account forever; revoked keys stay revoked
    * (the wallet derives a fresh key instead).
    */
-  async registerKey(accountId: string, keyHash: string): Promise<RegisterOutcome> {
+  async registerKey(
+    accountId: string,
+    keyHash: string,
+    sealedView: string
+  ): Promise<RegisterOutcome> {
     const outcome = await dbOp(() =>
       this.db.transaction(async (tx): Promise<RegisterOutcome> => {
         await tx.insert(accounts).values({ id: accountId }).onConflictDoNothing();
@@ -89,7 +105,7 @@ export class AccountStore {
 
         const inserted = await tx
           .insert(apiKeys)
-          .values({ keyHash, accountId })
+          .values({ keyHash, accountId, sealedView })
           .onConflictDoNothing()
           .returning({ keyHash: apiKeys.keyHash });
         // Lost a race with another registration of the same hash.

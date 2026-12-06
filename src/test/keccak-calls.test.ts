@@ -1,9 +1,10 @@
 /**
  * Pure unit tests: Ethereum keccak helpers (src/lib/keccak.ts) and JSON-RPC
- * call counting (src/lib/billing/calls.ts). No Redis or Postgres needed.
+ * call counting (src/lib/calls.ts). No Redis or Postgres needed.
  */
 
 import { describe, expect, test } from "bun:test";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   accountIdOf,
   keccakHex,
@@ -11,8 +12,11 @@ import {
   memoOf,
   normalizeHex32,
   parseHex32,
+  sealViewKey,
+  unsealViewKey,
+  viewKeyOf,
 } from "../lib/keccak";
-import { countCalls } from "../lib/billing/calls";
+import { countCalls } from "../lib/calls";
 
 const hex = (byte: string) => parseHex32(`0x${byte.repeat(32)}`)!;
 
@@ -24,30 +28,49 @@ describe("keccak", () => {
     );
   });
 
-  // Fixed vectors, shared with deploy/smoke-test.sh (which can't compute
-  // keccak in bash) and the wallet. Don't change them without updating both.
-  test("account id, key hash and memo vectors", () => {
+  // Fixed vectors, shared with deploy/smoke-test.sh, the wallet and
+  // zxstimlabs/rpc-pay-contracts (test_memoVectors, checked in Solidity and
+  // with cast). Don't change them on one side only.
+  test("account id and key hash vectors", () => {
     expect(accountIdOf(hex("11"))).toBe(
       "0x0363c4eebeccc707e44b819fa9dfe2df56f4e9ed7b656c8580c0611c22a9df5f"
     );
     expect(keyHashOf(hex("22"))).toBe(
       "0xc4bd59e1394781d1c7bf20a2c0b30c2acc9fbdd52dc5e0d76917de4034ebdf59"
     );
-    expect(memoOf(hex("33"))).toBe(
-      "0x02cc96397d444c8ebdd3c75f2c53fc945bed8aab1e8da3f22ecca96cd45f8c57"
-    );
   });
 
-  // Computed in Solidity by zxstimlabs/rpc-pay-contracts (test_memoVectors):
-  // secret_0 = keccak256(abi.encodePacked(0x11…11, "zxstim-rpc/pay/v1", uint256(0))).
-  test("matches the contract repo's Solidity vectors", () => {
-    const tag = new TextEncoder().encode("zxstim-rpc/pay/v1");
-    const n0 = new Uint8Array(32); // uint256(0), big-endian
-    const secret0 = keccakHex(hex("11"), tag, n0);
-    expect(secret0).toBe("0xac650f8aa93b37c10812ee360ce77fdf5d780b56f6341b946537505f9f67e445");
-    expect(memoOf(parseHex32(secret0)!)).toBe(
-      "0xc5e67ffdd63e0e0ba0977564cf874f137c18fb138ea3153835c39a1c375d5541"
+  test("view key and memo vectors (v2: one sequence per chain)", () => {
+    const view = viewKeyOf(hex("11"));
+    expect(`0x${bytesToHex(view)}`).toBe(
+      "0x1cdf374baadd05bb90fcae2a504ad851382abcdfd94f5aaf1386c6c7471aef0a"
     );
+    const vectors: [number, number, string][] = [
+      [11155111, 0, "0x96d8ae9f552b95d88e676aca85fd396bc8b5e54ed9fb1b5c23e718ae189fcf9d"],
+      [11155111, 1, "0xa0fa9baf5150828a23254e61828038f23215806476391ddb1dc6a0845d1224c0"],
+      // Paid once on Base Sepolia for the develop smoke test.
+      [84532, 0, "0x50670ddd154eaf8220c9a94e8c7929eed839aa2bdca4ec41b6777fb069ac2d8c"],
+      [84532, 1, "0xd40b33bbe0a64d9a429acfe2914ec13c0337f91d0dfac51c2648dfa63c6b4980"],
+      [421614, 0, "0xfc3aeaac76b9477a6d1d24d909a97ed6f59f6045a9985306b46a023fa7030f5f"],
+      [421614, 1, "0x9ed79cd3567cf60112c21d861216d94df5e73004e05ae5b7ac34b6777f192837"],
+      [1, 0, "0x5e9642ccd51a3646fc92804d8dfb206c99fbbb89987aff9adeddf84f2b6f885b"],
+      [8453, 0, "0x54a73d6891420ecadbdea4efc913a009346bdd63106434bb5f0e691c8f2fafb7"],
+      [42161, 0, "0x903fb0a3dbac7fbebb4192145ba44151c649d808f0368055787ffa384cf3f1b5"],
+    ];
+    for (const [chainId, n, memo] of vectors) {
+      expect([chainId, n, memoOf(view, chainId, n) as string]).toEqual([chainId, n, memo]);
+    }
+  });
+
+  test("sealing: only the API key it was sealed with opens it; the sealed form reveals nothing", () => {
+    const view = viewKeyOf(hex("11"));
+    const sealed = sealViewKey(view, hex("22"));
+    expect(sealed).toBe("0x5bbb515d795c195434a845263b53fd31661b83cde307062244d23a02e630b1a9");
+    expect(unsealViewKey(parseHex32(sealed)!, hex("22"))).toEqual(view);
+    expect(unsealViewKey(parseHex32(sealed)!, hex("23"))).not.toEqual(view);
+    // Each key seals differently, and none equals the view key itself.
+    expect(sealViewKey(view, hex("23"))).not.toBe(sealed);
+    expect(sealed).not.toBe(`0x${bytesToHex(view)}`);
   });
 
   test("parseHex32 accepts 32 bytes of hex with or without 0x, nothing else", () => {

@@ -96,7 +96,9 @@ services:
     restart: unless-stopped
     read_only: true
     tmpfs: [/tmp]
-    # The app logs only its startup line; cap the file anyway.
+    # The app writes only its privacy-safe operational log (src/lib/log.ts:
+    # errors without messages, hourly counts). Kept small, and gone when the
+    # container is replaced.
     logging:
       driver: json-file
       options:

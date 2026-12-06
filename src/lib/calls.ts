@@ -1,7 +1,9 @@
 /**
- * Count the JSON-RPC calls in a request body (1 credit = 1 call; a batch of
- * N costs N). The body is only parsed to count; the proxy still forwards the
- * original bytes untouched.
+ * Count the JSON-RPC calls in a request body and apply the rules both /rpc
+ * routes share (batch size, blocked methods; see `rpcConfig.calls`). Each
+ * call counts: 1 credit on the billed route, 1 against the free allowance on
+ * the keyless one, so a batch of N counts N. The body is only parsed to
+ * count; the proxy still forwards the original bytes untouched.
  */
 
 export type CallCount =

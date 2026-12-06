@@ -15,12 +15,66 @@ import type { Elysia } from "elysia";
 const IP_HASH_SALT = randomBytes(32);
 
 /**
- * SHA-256(salt || ip) as a hex string. Salt is prepended for domain
- * separation (output cannot be confused with a plain SHA-256(ip) lookup
- * against a precomputed table of known IPs).
+ * SHA-256(salt || bucket) as a hex string, where the bucket is the IP's
+ * rate-limit bucket (`ipBucket`: an IPv6 address counts as its /64). Salt is
+ * prepended for domain separation (output cannot be confused with a plain
+ * SHA-256(ip) lookup against a precomputed table of known IPs).
  */
 export const hashClientIp = (ip: string): string =>
-  createHash("sha256").update(IP_HASH_SALT).update(ip).digest("hex");
+  createHash("sha256").update(IP_HASH_SALT).update(ipBucket(ip)).digest("hex");
+
+const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
+const HEXTET = /^[0-9a-f]{1,4}$/;
+
+/**
+ * The 8 16-bit groups of an IPv6 address (`::` and a dotted IPv4 tail
+ * expanded), or null if it isn't one.
+ */
+const ipv6Groups = (address: string): number[] | null => {
+  let text = address;
+  let v4: number[] | undefined;
+  const lastColon = text.lastIndexOf(":");
+  const tail = text.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const octets = tail.split(".").map(Number);
+    if (!IPV4.test(tail) || octets.some((o) => o > 255)) return null;
+    v4 = [(octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!];
+    text = `${text.slice(0, lastColon + 1)}0:0`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const split = (part: string) => (part === "" ? [] : part.split(":"));
+  const left = split(halves[0]!);
+  const right = halves.length === 2 ? split(halves[1]!) : [];
+  const missing = 8 - left.length - right.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const all = [...left, ...Array<string>(halves.length === 2 ? missing : 0).fill("0"), ...right];
+  if (!all.every((g) => HEXTET.test(g))) return null;
+  const groups = all.map((g) => parseInt(g, 16));
+  if (v4) [groups[6], groups[7]] = v4;
+  return groups;
+};
+
+/**
+ * Which rate-limit bucket an IP falls in. IPv4: the address. IPv6: its /64,
+ * because one subscriber is routinely handed a whole /64 and could otherwise
+ * rotate through 2^64 buckets. An IPv4-mapped IPv6 address (`::ffff:1.2.3.4`,
+ * how a dual-stack socket reports an IPv4 peer) is that IPv4 address.
+ * Anything unparseable is its own bucket, as given.
+ */
+export const ipBucket = (ip: string): string => {
+  const address = ip.trim().toLowerCase().replace(/%.*$/, ""); // drop a zone id
+  if (!address.includes(":")) return address;
+  const groups = ipv6Groups(address);
+  if (!groups) return address;
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+    return [groups[6]! >> 8, groups[6]! & 0xff, groups[7]! >> 8, groups[7]! & 0xff].join(".");
+  }
+  return `${groups
+    .slice(0, 4)
+    .map((g) => g.toString(16))
+    .join(":")}::/64`;
+};
 
 type AppServer = Elysia["server"];
 

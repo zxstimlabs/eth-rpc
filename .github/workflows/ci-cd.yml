@@ -63,6 +63,7 @@ jobs:
     env:
       REDIS_URL: redis://localhost:6379
       DATABASE_URL: postgres://zxstim:test@localhost:5432/zxstim_rpc
+      PAY_NETWORK: testnet
       TRUST_PROXY: "1"
       # Fake upstreams: tests mock fetch. Distinct so routing tests can tell chains apart.
       ETHEREUM_RPC_URL: http://upstream.invalid/eth
@@ -185,12 +186,14 @@ jobs:
           SEPOLIA_RPC_URL: ${{ secrets.SEPOLIA_RPC_URL }}
           ARBITRUM_SEPOLIA_RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
           BASE_SEPOLIA_RPC_URL: ${{ secrets.BASE_SEPOLIA_RPC_URL }}
+          # Not a secret: production credits mainnet payments only, develop testnet ones.
+          PAY_NETWORK: ${{ github.ref_name == 'main' && 'mainnet' || 'testnet' }}
         run: |
           vars="ETHEREUM_RPC_URL ARBITRUM_RPC_URL BASE_RPC_URL SEPOLIA_RPC_URL ARBITRUM_SEPOLIA_RPC_URL BASE_SEPOLIA_RPC_URL"
           for v in $vars; do
             [ -n "${!v}" ] || { echo "::error::secret $v is empty in environment ${{ github.ref_name == 'main' && 'production' || 'develop' }}"; exit 1; }
           done
-          for v in $vars; do printf '%s=%s\n' "$v" "${!v}"; done \
+          { for v in $vars PAY_NETWORK; do printf '%s=%s\n' "$v" "${!v}"; done; } \
             | ssh server "umask 077; cat > /opt/$STACK/.env.next"
 
       - name: Pull, restart, health check (rolls back on failure)

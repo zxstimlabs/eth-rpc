@@ -11,13 +11,13 @@ An [Elysia](https://elysiajs.com) / [Bun](https://bun.sh) backend that exposes p
 | Arbitrum Sepolia | `/rpc/arbitrum-sepolia` | `ARBITRUM_SEPOLIA_RPC_URL` |
 | Base Sepolia     | `/rpc/base-sepolia`     | `BASE_SEPOLIA_RPC_URL`     |
 
-Every endpoint is designed to be called directly from a browser: open CORS, per-client rate limiting, zero request logging, and no client data at rest. Each path also has a **billed** form, `/rpc/{chain}/{api-key}`, that spends prepaid credits (see [Billing](#billing-prepaid-credits)).
+Every endpoint is designed to be called directly from a browser: open CORS, per-client rate limiting, zero request logging, and no client data at rest. The keyless paths are the **free tier**: no account, a daily allowance per client (see [Free allowance](#free-allowance)). Each path also has a **billed** form, `/rpc/{chain}/{api-key}`, that spends prepaid credits (see [Billing](#billing-prepaid-credits)).
 
 ## Getting Started
 
 ```bash
 bun install
-cp .env.example .env.local   # then fill in REDIS_URL, DATABASE_URL and all six *_RPC_URL values
+cp .env.example .env.local   # then fill in REDIS_URL, DATABASE_URL, PAY_NETWORK and all six *_RPC_URL values
 bun run dev
 ```
 
@@ -42,20 +42,25 @@ Every variable in `.env.example` is required — the server reads them once at l
 src/
 ├── index.ts              # Root app — connects Redis, migrates Postgres, mounts modules, /health, :8000
 ├── config/
-│   ├── rpc.ts            # Rate-limit budgets (keyless and billed). Never client-supplied.
-│   └── billing.ts        # Lease sizes, key limits, batch cap, blocked methods
+│   ├── rpc.ts            # Rate limits, the free allowance, batch cap, blocked methods. Never client-supplied.
+│   ├── billing.ts        # Pricing, RpcPay contracts, scans, lease sizes, key limits
+│   └── log.ts            # Log summary window
 ├── db/
-│   ├── schema.ts         # Drizzle schema: accounts, api_keys, payments, indexer_state
+│   ├── schema.ts         # Drizzle schema: accounts, api_keys (+ sealed view keys), payments (credited)
 │   └── index.ts          # Bun SQL client + Drizzle, migrateDb(), dbHealthy()
 ├── lib/
-│   ├── client-id.ts      # Salted SHA-256 hash of client IP (rate-limit key)
-│   ├── keccak.ts         # Ethereum keccak256: account ids, key hashes, payment memos
+│   ├── client-id.ts      # Salted SHA-256 hash of the client's IP bucket (IPv6: /64), the rate-limit key
+│   ├── calls.ts          # Count and check the JSON-RPC calls in a body (both routes)
+│   ├── free-quota.ts     # The free allowance: calls per client per minute/day, daily total
+│   ├── keccak.ts         # Ethereum keccak256: account ids, key hashes, view keys, memos, sealing
+│   ├── log.ts            # Privacy-safe operational log: errors without messages, hourly counts
 │   ├── redis.ts          # Shared Redis client
 │   ├── redis-rate-limit.ts
-│   └── billing/          # Leases (hot path), accounts/keys, claims, call counting
+│   ├── upstreams.ts      # Chain path → upstream URL
+│   └── billing/          # Leases (hot path), accounts/keys, scans + crediting, RpcPay/Chainlink reads
 ├── modules/
 │   ├── rpc/              # JSON-RPC proxy: keyless and billed routes (controller + service)
-│   └── account/          # /v1 key registration, balance, claims (controller + service)
+│   └── account/          # /v1 key registration, balance (controller + service)
 └── test/
 drizzle/                  # Generated SQL migrations (committed), applied at startup
 ```
@@ -91,7 +96,29 @@ Point viem / ethers / web3.js at that URL instead of your Alchemy/Infura/etc. UR
 
 **CORS:** `Access-Control-Allow-Origin: *`, credentials off. `OPTIONS` preflights are short-circuited by `@elysiajs/cors` and never proxied upstream.
 
-**Adding a chain:** add a `[path, requireEnv("…_RPC_URL")]` entry to `UPSTREAMS` in `src/modules/rpc/index.ts` (both the keyless and billed routes use it), the var in `.env.example`, and a row in the routing test in `src/test/rpc.test.ts`.
+#### Free allowance
+
+The keyless route is the free tier. Free means **no account**: accounts never get free credits, because anyone can make unlimited accounts, so the only scarce thing a client has is its IP. Counted in JSON-RPC calls (a batch of N counts N), per client IP (IPv6: per /64), in `rpcConfig.free`:
+
+| Budget | Calls |
+|---|---|
+| per client, per minute | 200 (a wallet's page-load burst) |
+| per client, per UTC day | 10,000 ($1 of credits) |
+| every keyless client together, per UTC day | 20,000 |
+
+The daily total exists because every route and environment shares the upstream's free plan (Alchemy Free: 30M compute units a month, about 40,000 calls a day); it keeps free traffic to about half, so it can't spend the month's quota early. Paid traffic isn't counted against it.
+
+| Response | When |
+|---|---|
+| upstream's response | counted against the allowance |
+| `400` | not JSON-RPC, a batch over 100 calls, or a blocked method (`debug_*`, `trace_*`) — nothing counted or forwarded |
+| `405` | not a POST |
+| `429` + `Retry-After` | the minute, the day's allowance or the day's total is used up (JSON-RPC error `-32005`); a request that doesn't fit is refused whole |
+| `503` + `Retry-After` | Redis unavailable — fails closed, nothing proxied |
+
+On top of that, the per-request rate limit (200 requests/min per client) still applies.
+
+**Adding a chain:** add a `[path, requireEnv("…_RPC_URL")]` entry to `UPSTREAMS` in `src/lib/upstreams.ts` (both the keyless and billed routes use it), the var in `.env.example`, and a row in the routing test in `src/test/rpc.test.ts`.
 
 ### `POST /rpc/{chain}/{api-key}` — billed JSON-RPC proxy
 
@@ -102,19 +129,20 @@ Same proxy, same privacy, but each JSON-RPC call costs 1 credit (a batch of N co
 | upstream's response + `X-Credits-Remaining` | charged; JSON-RPC errors such as `execution reverted` count (the upstream did the work) |
 | upstream 5xx / 429, or 502 | upstream failed → **refunded** |
 | `400` | not JSON-RPC, a batch over 100 calls, or a blocked method (`debug_*`, `trace_*`) — not charged |
-| `401` / `402` | unknown or revoked key / out of credits (JSON-RPC error body) |
-| `503` + `Retry-After` | Redis or Postgres unavailable — fails closed, nothing proxied |
+| `401` / `402` | unknown or revoked key / out of credits, after looking on-chain for new payments (JSON-RPC error body) |
+| `503` + `Retry-After` | Redis or Postgres unavailable, or out of credits while a chain couldn't be read — fails closed, nothing proxied |
 
 Rate limit: 1,200 requests/min per client IP (`rpcConfig.keyedRateLimit`), per IP rather than per key so minting random keys can't buy fresh buckets.
 
-### `/v1` — accounts, keys, claims
+### `/v1` — accounts, keys, balance
 
 | Endpoint | Auth | |
 |---|---|---|
-| `POST /v1/account/keys` `{keyHash}` | `Authorization: Account <account-secret>` | register an API key (by its hash); creates the account on first use |
+| `POST /v1/account/keys` `{key}` | `Authorization: Account <account-secret>` | register an API key; creates the account on first use. Stored: the key's hash and the account's view key sealed with the key |
 | `DELETE /v1/account/keys/{keyHash}` | `Account …` | revoke a key (revoked keys stay revoked) |
-| `GET /v1/account` | `Authorization: Bearer <api-key>` | `{credits}` |
-| `POST /v1/claims` `{secret}` | `Bearer …` | claim a payment: `200` credited, `202` not seen on-chain yet (retry), `409` already claimed |
+| `GET /v1/account` | `Authorization: Bearer <api-key>` | `{credits}`, after looking on-chain for new payments; `503` if a chain couldn't be read (retry) |
+
+There is no claim endpoint: paying on-chain is all the wallet does.
 
 60 requests/min per client IP. All values are 32 bytes of hex (`0x` optional).
 
@@ -125,22 +153,32 @@ Mullvad-style: no email, no username, no wallet address. **An account is a 32-by
 ```
 account id = keccak256("zxstim-rpc/account/v1" ‖ account_secret)
 key hash   = keccak256(api_key)                      (API keys are derived by the wallet too)
-secret_n   = keccak256(account_secret ‖ "zxstim-rpc/pay/v1" ‖ uint256(n))   (wallet only)
-memo_n     = keccak256(secret_n)                     (goes on-chain)
+view key   = keccak256("zxstim-rpc/view/v1" ‖ account_secret)
+memo       = keccak256("zxstim-rpc/pay/v2" ‖ view_key ‖ uint256(chainId) ‖ uint256(n))   (goes on-chain; n = 0, 1, … per chain)
+sealed     = view_key XOR keccak256("zxstim-rpc/seal/v1" ‖ api_key)                       (stored with each key)
 ```
+
+Only hashing and XOR, no public-key cryptography, so nothing here is weakened by quantum computers beyond Grover's square root (a 256-bit secret keeps 128 bits of security). Secrets and keys must be 32 random bytes: a key hash is stored, so a guessable key could be brute-forced from a database copy.
 
 **Paying.** The wallet calls the ownerless payment contract ([zxstimlabs/rpc-pay-contracts](https://github.com/zxstimlabs/rpc-pay-contracts)) with a fresh `memo_n`: ETH (0.001 / 0.002 / 0.005 / 0.01 / 0.02 / 0.05) or USDC/USDT ($2 / $5 / $10 / $50 / $100) on Ethereum, Base or Arbitrum (testnets for develop). Fixed amounts make payments hard to tell apart; one-time memos make them unlinkable. Funds go straight to the treasury (a Safe); the contract holds nothing and has no owner.
 
-**Claiming.** A payment indexer records each `Paid(memo, token, amount)` event in `payments` with its credits ($1 = 10,000 credits; ETH valued at the Chainlink ETH/USD price at the payment's block). The wallet then posts `secret_n` to `/v1/claims` with its API key: the server checks `keccak256(secret_n)`, marks the payment claimed and adds the credits. Anyone can read a memo on-chain, but only the wallet knows the secret. The payment ↔ account link exists only during that request; **`payments` has no account column.** After a lost phone, the wallet re-derives its memos from the seed, finds them on-chain and claims anything unclaimed.
+**Crediting — no claim call.** The contract stores each payment by memo (`paymentsBatch(memos) → (token, amount, paidAt)[]`; a memo can be paid once). The server finds an account's payments itself, without learning anything it keeps:
+
+- At key registration the server stores the account's view key **sealed with that API key**, and of the key only its hash. A database copy alone can't unseal it, so it can't derive any memo or link any payment to an account.
+- Every billed request and balance read carries the API key. When the account is out of credits, running low (below 2,000), or the wallet reads its balance, the server unseals the view key in memory, reads the account's memos on each chain (`paymentsBatch`, 20 at a time until a batch has nothing paid; one `eth_call` for most accounts), credits new payments once they're a few blocks deep, and forgets the view key. A new account's first request picks up its payment in the same request.
+- $1 = 10,000 credits: stablecoins at $1, ETH at Chainlink's ETH/USD **as of `paidAt`** (rounds walked back from the latest), so waiting for the price to rise buys nothing.
+- Scans cost upstream calls and accounts are free to create, so they're rationed: one per account per 30 s when asked (10 min in the background), 200 per client IP and 2,000 in total per UTC day (`billingConfig.scan`).
+- `PAY_NETWORK` decides which contracts count: mainnet in production, testnet on develop. **`payments` has no account column**; the payment ↔ account link exists only during a scan. After a lost phone, the seed re-derives the account and its keys, and nothing was ever waiting to be claimed.
+- Caveat: an operator who started logging API keys could link payments while doing so (as with any server-side secret); Postgres's write-ahead log briefly holds a credit's payment row and balance update together until it's recycled.
 
 **Spending — leases.** Every credit is in exactly one place: Postgres `accounts.balance`, or a Redis *lease* (`src/lib/billing/leases.ts`):
 
 - A billed request is one atomic Redis script: lease ≥ n → subtract; otherwise refill.
 - A refill moves up to 1,000 credits from Postgres into the lease (`balance -= take`, `leased += take`) under a per-account lock, in the background once a lease falls below 200. One Postgres write per ~1,000 calls instead of one per call, no hot-row contention, and requests keep flowing through a brief Postgres outage.
-- Leases idle for 5 minutes go back to Postgres. Claims only touch Postgres; the next refill picks them up — there's no cache to invalidate.
+- Leases idle for 5 minutes go back to Postgres. Crediting only touches Postgres; the next refill picks it up — there's no cache to invalidate.
 - **Redis keeps nothing on disk.** If it restarts, the leases are gone; a random `epoch` key changes, and each account's next refill sees its `leased` belongs to a dead epoch and **refunds all of it**. The customer loses nothing; we give away at most one lease ($0.10) per active account.
 
-**Not built yet:** the payment indexer (needs the deployed contract addresses), contract deployment, and the wallet side. Open: Postgres backups (encrypted, off the box), the free allowance for keyless users of our own apps, an `eth_getLogs` block-range cap.
+**Not built yet:** mainnet contract deployment and the wallet side. Open: Postgres backups (encrypted, off the box), an `eth_getLogs` block-range cap.
 
 ## Rate limiting
 
@@ -148,7 +186,7 @@ The rpc and account modules use [`elysia-rate-limit`](https://github.com/rayriff
 
 - **`countFailedRequest: true`** — 4xx/5xx responses still consume the budget, so an attacker cannot spam deliberately-erroring calls for free.
 - **`scoping: "scoped"`** — each limiter's hooks apply only to its module; `/` and `/health` are never throttled.
-- **Client key** — the custom generator (see `src/lib/client-id.ts`) returns `sha256(salt || ip)` as a hex string; Redis stores that digest (under `zxstim-rpc:rl:*`), never the IP. Each key expires with its window. Unidentifiable clients share one bucket under the empty-string key.
+- **Client key** — the custom generator (see `src/lib/client-id.ts`) returns `sha256(salt || bucket)` as a hex string, where the bucket is the IP, or for IPv6 its /64 (one subscriber usually gets a whole /64; per-address buckets would hand them 2^64 of them). Redis stores that digest (under `zxstim-rpc:rl:*` and `zxstim-rpc:free:*`), never the IP. Each key expires with its window (a minute; the free allowance's daily counters at the end of the UTC day). Unidentifiable clients share one bucket under the empty-string key.
 - **Fails closed** — if Redis is down, stalled (> 500 ms) or erroring, requests get **503** with `Retry-After: 5` (CORS headers intact) instead of being served uncounted. `GET /health` returns 200 only while Redis and Postgres both answer.
 - **Redis config** (`deploy/compose.yaml`) — persistence off (`--save ""`, no AOF), 64 MB cap, no published port. Counters and the key cache expire; credit leases don't, so they're never evicted.
 - The salt is per-process, so counts reset when the app restarts.
@@ -157,11 +195,29 @@ The rpc and account modules use [`elysia-rate-limit`](https://github.com/rayriff
 
 The goal across the whole app is: **the upstream RPC provider cannot distinguish customers, and this server never stores who its customers are.** Concretely:
 
-- **No logging.** No access logs, no request/response bodies written anywhere. The only log is a single startup line in `src/index.ts`. Postgres runs with `log_min_error_statement=panic` (never logs query text) and no connection logging.
-- **Billing state only, no client data, at rest.** Postgres holds account ids, API key hashes, balances and on-chain payments — digests and numbers. No IPs, no timestamps, no request records, no wallet addresses, and nothing links a payment to an account. Redis holds salted-hash rate-limit counters (each expiring with its window), credit leases, and a key-hash cache, in memory only.
+- **No request logging — only a privacy-safe operational log.** No access logs, no request/response bodies, nothing per request. The app writes (`src/lib/log.ts`) a startup line, unexpected errors as class name + code + stack frames — **never the message**, which can embed query values or upstream URLs holding provider keys — at most once per kind per hour, and an hourly summary of counts. Field and metric names are closed lists, and any value that looks like a key, hash or IP is dropped. Postgres runs with `log_min_error_statement=panic` (never logs query text) and no connection logging.
+- **Billing state only, no client data, at rest.** Postgres holds account ids, API key hashes with sealed view keys (unreadable without the API key), balances and credited payments (chain, memo, amount) — digests and numbers. No IPs, no timestamps, no request records, no wallet addresses, and nothing links a payment to an account. Redis holds salted-hash rate-limit and scan-rationing counters (each expiring with its window: a minute, or the end of the UTC day for the daily ones), credit leases, and a key-hash cache, in memory only.
 - **IPs are not stored in plaintext.** The rate limiter stores salted hashes only; the salt is in-process memory and dies with the process.
 - **Customer headers are dropped, not passed through.** `RpcService.proxy` uses an allowlist (not a denylist), so new browser fingerprinting headers are blocked by default.
 - **User-Agent is overwritten.** Every outbound request carries `zxstim-rpc/1.0` regardless of what the customer sent.
+
+## Logs — reading them on the server
+
+```bash
+docker compose -p zxstim-rpc -f /opt/zxstim-rpc/compose.yaml logs app        # add --timestamps for Docker's times
+```
+
+One JSON object per line; nothing in them identifies a client:
+
+```json
+{"event":"started","port":8000}
+{"event":"error","where":"/rpc/:chain/:key","error":"TypeError","stack":["at spendOrScan (src/modules/rpc/index.ts:133:11)", "…"]}
+{"event":"summary","windowSec":3600,"counts":{"rpc.upstream.base.429":3,"scan.scanned":12,"unavailable.billing":1}}
+```
+
+- `error` — a bug. Code locations come from the source map embedded in the binary. The same kind of error is written once per hour; repeats show up as `error.repeated.<where>` in the summary. Redis/Postgres outages and out-of-credits aren't bugs: they're counted (`unavailable.*`, `failed.*`, `rpc.out_of_credits`).
+- `summary` — counts for the past hour, written only if something happened (also on shutdown): `rpc.upstream.<chain>.<5xx|429|unreachable>`, `rpc.free.limited.<minute|day|total>`, `rpc.out_of_credits`, `unavailable.<redis|billing>`, `scan.<scanned|recent|rationed>`, `scan.chain_failed.<chainId>`, `failed.<where>`, `error.repeated.<where>`.
+- Where it's kept: Docker's `json-file` driver writes the app's stdout to a file on the server, capped at 2 × 1 MB (oldest dropped), and deletes it when the container is replaced, i.e. on every deploy. A restart after a crash keeps it.
 
 ## Deployment note — client IPs behind nginx
 
@@ -181,7 +237,7 @@ The app sits behind nginx (TLS) and Docker, so its TCP peer is never the real cl
 - **Stack:** app + Redis 8.12 + Postgres 19 (`deploy/compose.yaml`), on a private network; only the app's port is published, on `127.0.0.1`.
 - **Secrets** (the six `*_RPC_URL`) live in the GitHub environment and only reach the server at deploy time, as `/opt/<stack>/.env` (mode 600). The **Postgres password** is generated on the server by `deploy.sh` into `/opt/<stack>/db.env` (mode 600) once per stack and never leaves it. Don't delete production's `db.env`: the data volume was initialised with it.
 - **Access:** the runner joins Tailscale with a per-environment OIDC credential (no stored secret) as `tag:ci`, which the tailnet policy lets reach only `tag:server`'s SSH, as user `deploy`. The server has no public SSH.
-- **develop smoke test** (`deploy/smoke-test.sh`, refuses non-dev stacks): `/health`; every chain returns its correct chain id (catches wrong or swapped secrets); CORS preflight; per-client rate-limit counting in Redis (no raw IPs, 60s expiry, persistence off); billing end to end (register a key, claim a payment, spend credits, balance; no IPs or raw secrets in Postgres; Postgres logging off); a Redis outage → 503 + `Retry-After`, then recovery with the lost lease refunded; the app logged only its startup line.
+- **develop smoke test** (`deploy/smoke-test.sh`, refuses non-dev stacks): `/health`; every chain returns its correct chain id (catches wrong or swapped secrets); CORS preflight; per-client rate-limit counting in Redis (no raw IPs, 60s expiry, persistence off); billing end to end (an unpaid account's balance read scans all three testnet contracts and finds nothing, its key gets 402; the test account's key finds its real testnet payment with no claim call; spend credits, balance; no IPs, secrets, keys or view keys in Postgres; Postgres logging off); the free allowance counts calls and refuses `debug_*`; a Redis outage → 503 + `Retry-After`, then recovery with the lost lease refunded; every app log line is a safe JSON event (startup first, no errors) with no client IP, key, memo or URL in it.
 - **On the server:** `deploy/deploy.sh` swaps in the new `.env`, pulls, restarts, checks `/health` for 30s, and **rolls back** to the previous image and `.env` if unhealthy.
 - **Rollback by hand:** re-run the workflow for an earlier commit (Actions → CI/CD → Run workflow on that branch), or on the server: `IMAGE=<old ref> HOST_PORT=<port> docker compose -p <stack> -f /opt/<stack>/compose.yaml up -d`. Migrations only move forward, so keep schema changes backward-compatible with the previous image.
 - Workflow logs are public (public repo): nothing in the pipeline prints secrets or container logs.
@@ -193,10 +249,15 @@ docker compose -f deploy/compose.test.yaml run --rm --build test   # its own Red
 docker compose -f deploy/compose.test.yaml down
 ```
 
-- `rpc.test.ts` — keyless proxy: headers stripped, fixed `User-Agent`, byte-for-byte body, CORS, preflights never proxied, per-chain routing, rate limiting and fail-closed 503.
+- `rpc.test.ts` — keyless proxy: headers stripped, fixed `User-Agent`, byte-for-byte body, CORS, preflights never proxied, per-chain routing, rate limiting, the free allowance (calls counted, 400/405/429, per client and per /64) and fail-closed 503.
+- `free-quota.test.ts` — the free allowance's counters against real Redis: all-or-nothing, minute window, daily allowance and total resetting at UTC midnight, expiries.
+- `client-id.test.ts` — which IP the limiters key on, IPv6 /64 and IPv4-mapped buckets, salted digests.
 - `rpc-keyed.test.ts` — billed route: per-call charging, batches, refunds on upstream failure, 400/401/402/404/405/503, CORS-exposed balance header.
 - `billing-leases.test.ts` — the lease engine against real Redis + Postgres: refills, drains, concurrency (never overspends), refunds, idle returns, Redis-restart refund.
-- `billing-accounts.test.ts`, `account-api.test.ts` — keys (register, conflict, revoke, cap, cache), claims (once only, races, no account link stored), the /v1 API.
-- `keccak-calls.test.ts` — Ethereum keccak vectors (shared with the smoke test and the contract repo) and call counting.
+- `billing-accounts.test.ts`, `account-api.test.ts` — keys (register, conflict, revoke, cap, cache, sealed view keys), crediting (once only, races, ETH priced at payment time, unreadable chains → 503, no account link stored), the /v1 API end to end with no claim call.
+- `billing-scanner.test.ts` — scans: unsealing with the presented key, crediting the right account, rationing (per-account gaps, per-IP and daily budgets), fail-closed.
+- `payments-chain.test.ts` — scanning RpcPay `paymentsBatch` over JSON-RPC (gap limit, confirmation by age, decoding, failing chains) and Chainlink ETH/USD at a past time (round search, stalled feeds, phase starts).
+- `log.test.ts` — the operational log: error messages never written, codes and labels filtered, once-per-window errors, hourly counts, the bare 500.
+- `keccak-calls.test.ts` — Ethereum keccak vectors (view key, memos, sealing; shared with the smoke test and the contract repo) and call counting.
 
 Tests need a disposable Redis (`REDIS_URL`) and Postgres (`DATABASE_URL`): they reset counters, pause Redis writes and write accounts. No test hits a real upstream, but all six `*_RPC_URL` must be set; give them distinct values or the routing test can't catch a route pointing at the wrong chain.

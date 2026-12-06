@@ -10,7 +10,10 @@
  *
  * Two Elysia instances share the `/rpc` prefix:
  *
- *   `rpc`       `/rpc/{chain}`        keyless; per-IP rate limit only
+ *   `rpc`       `/rpc/{chain}`        keyless (free): a per-IP request limit,
+ *                                     plus the free allowance in calls (per
+ *                                     IP per minute and per day, and a daily
+ *                                     total; see lib/free-quota)
  *   `rpcKeyed`  `/rpc/{chain}/{key}`  billed: 1 credit per JSON-RPC call
  *                                     (see lib/billing), its own per-IP limit
  *
@@ -36,46 +39,22 @@ import {
   BillingUnavailableError,
   InsufficientCreditsError,
   accountStore,
-  countCalls,
+  creditScanner,
   leaseStore,
 } from "../../lib/billing";
+import { countCalls } from "../../lib/calls";
+import { FreeQuota, type FreeLimit } from "../../lib/free-quota";
+import { count, logError } from "../../lib/log";
 import { keyHashOf, parseHex32 } from "../../lib/keccak";
+import { upstreamFor } from "../../lib/upstreams";
 import { billingConfig } from "../../config/billing";
 import { rpcConfig } from "../../config/rpc";
 import { RpcService } from "./service";
 
 // --- Configuration ---------------------------------------------------------
 
-/**
- * Upstream JSON-RPC endpoints, one per supported chain. Read once at
- * module load. The process refuses to start without any of them — failing
- * fast here is better than returning 500s at runtime when a particular
- * chain's path is hit.
- *
- * When you add a new chain: add a line here (path → env var). Both the
- * keyless and the billed route pick it up.
- */
-const requireEnv = (name: string): string => {
-  const value = process.env[name];
-  if (!value) {
-    throw new Error(`${name} is not set`);
-  }
-  return value;
-};
-
-// A Map, so names every object has (`toString`, `__proto__`) aren't chains.
-const UPSTREAMS: ReadonlyMap<string, string> = new Map([
-  // Mainnets
-  ["ethereum", requireEnv("ETHEREUM_RPC_URL")],
-  ["arbitrum", requireEnv("ARBITRUM_RPC_URL")],
-  ["base", requireEnv("BASE_RPC_URL")],
-  // Testnets (Sepolia-based)
-  ["sepolia", requireEnv("SEPOLIA_RPC_URL")],
-  ["arbitrum-sepolia", requireEnv("ARBITRUM_SEPOLIA_RPC_URL")],
-  ["base-sepolia", requireEnv("BASE_SEPOLIA_RPC_URL")],
-]);
-
-const upstreamFor = (chain: string): string | undefined => UPSTREAMS.get(chain);
+// Upstreams (chain path → provider URL) live in lib/upstreams.ts; both the
+// keyless and the billed route pick up every chain listed there.
 
 /**
  * `TRUST_PROXY=1` → take the client IP from `X-Real-IP` (set by our nginx).
@@ -99,11 +78,44 @@ const clientKey = (request: Request, server: Parameters<typeof clientIp>[1]) => 
 };
 
 /** A JSON-RPC-shaped error response (wallets show `error.message`). */
-const rpcError = (status: number, code: number, message: string) =>
+const rpcError = (
+  status: number,
+  code: number,
+  message: string,
+  headers: Record<string, string> = {}
+) =>
   new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code, message } }), {
     status,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...headers },
   });
+
+/**
+ * Forward to the upstream, counting its failures per chain (lib/log.ts:
+ * counts only). Unreachable → a JSON-RPC 502 rather than a thrown error.
+ */
+const forward = async (
+  request: Request,
+  chain: string,
+  upstream: string,
+  body: ArrayBuffer
+): Promise<Response | null> => {
+  let response: Response;
+  try {
+    response = await RpcService.proxy(request, upstream, body);
+  } catch {
+    count("rpc.upstream", `${chain}.unreachable`);
+    return null;
+  }
+  if (response.status >= 500) count("rpc.upstream", `${chain}.5xx`);
+  else if (response.status === 429) count("rpc.upstream", `${chain}.429`);
+  return response;
+};
+
+const FREE_LIMIT_MESSAGES: Record<FreeLimit, string> = {
+  minute: "rate limited",
+  day: "daily free allowance used up; use an API key for more",
+  total: "free tier at capacity for today; use an API key",
+};
 
 /**
  * Rate-limit counts live in Redis (shared `redis` client). Fails closed:
@@ -113,6 +125,16 @@ const rpcError = (status: number, code: number, message: string) =>
 export const rpcRateLimitStore = new RedisRateLimitContext(redis, {
   prefix: rpcConfig.rateLimit.redisKeyPrefix,
   timeoutMs: rpcConfig.rateLimit.redisTimeoutMs,
+});
+
+/** The free allowance (keyless route). Exported so tests can reset it. */
+export const freeQuota = new FreeQuota(redis, {
+  prefix: rpcConfig.free.redisKeyPrefix,
+  timeoutMs: rpcConfig.rateLimit.redisTimeoutMs,
+  perMinute: rpcConfig.free.perMinute,
+  perDay: rpcConfig.free.perDay,
+  totalPerDay: rpcConfig.free.totalPerDay,
+  minuteMs: rpcConfig.free.minuteMs,
 });
 
 export const rpcKeyedRateLimitStore = new RedisRateLimitContext(redis, {
@@ -167,24 +189,64 @@ export const rpc = new Elysia({ prefix: "/rpc" })
   // through to Elysia's default handling.
   .onError(({ error, set }) => {
     if (error instanceof RateLimiterUnavailableError) {
+      count("unavailable", "redis");
       set.status = 503;
       set.headers["retry-after"] = String(rpcConfig.rateLimit.unavailableRetryAfterSec);
       return "rate limiter unavailable";
     }
   })
-  // `.all()` accepts any HTTP method so each endpoint behaves as a
-  // drop-in for the upstream RPC URL. JSON-RPC is POST in practice, but
-  // being permissive costs nothing and avoids surprising library
-  // behaviour. Final paths are `/rpc/{chain}` (prefix + route).
+  // Final paths are `/rpc/{chain}` (prefix + route). `.all()` so that other
+  // methods get a JSON-RPC 405 rather than a bare 404.
   //
-  // All chains (mainnet and testnet) share the one rate-limit budget above.
-  .all("/:chain", ({ params, request }) => {
+  // All chains (mainnet and testnet) share one rate limit and one free
+  // allowance. The allowance counts the calls in the body, so it must be a
+  // JSON-RPC POST, and the body is checked (batch size, blocked methods)
+  // before anything is spent or forwarded.
+  .all("/:chain", async ({ params, request }) => {
     const upstream = upstreamFor(params.chain);
     if (!upstream) return rpcError(404, -32601, "unknown chain");
-    return RpcService.proxy(request, upstream);
+    if (request.method !== "POST") return rpcError(405, -32600, "use POST");
+
+    const body = await request.arrayBuffer();
+    const counted = countCalls(new TextDecoder().decode(body), rpcConfig.calls);
+    if (!counted.ok) return rpcError(400, counted.code, counted.message);
+
+    // Throws RateLimiterUnavailableError (503) when Redis can't answer.
+    const quota = await freeQuota.take(clientKey(request, getListeningServer()), counted.calls);
+    if (!quota.ok) {
+      count("rpc.free.limited", quota.limit);
+      return rpcError(429, -32005, FREE_LIMIT_MESSAGES[quota.limit], {
+        "retry-after": String(quota.retryAfterSec),
+      });
+    }
+    return (
+      (await forward(request, params.chain, upstream, body)) ??
+      rpcError(502, -32003, "upstream unavailable")
+    );
   });
 
 // --- Billed controller -----------------------------------------------------
+
+/**
+ * Spend `calls` credits. Out of credits → first look for payments the wallet
+ * made on-chain (there's no claim call), then try once more. If the scan
+ * couldn't run or a chain couldn't be read, the account may well have
+ * credits: that's a 503 (retry), not a 402.
+ */
+const spendOrScan = async (accountId: string, key: Uint8Array, client: string, calls: number) => {
+  try {
+    return await leaseStore.spend(accountId, calls);
+  } catch (error) {
+    if (!(error instanceof InsufficientCreditsError)) throw error;
+    const scan = await creditScanner.scan(accountId, key, client, "asked");
+    if (scan.status === "rationed") throw new BillingUnavailableError();
+    if (scan.status === "scanned" && scan.credited > 0) {
+      return leaseStore.spend(accountId, calls);
+    }
+    if (scan.status === "scanned" && scan.failed > 0) throw new BillingUnavailableError();
+    throw error;
+  }
+};
 
 export const rpcKeyed = new Elysia({ prefix: "/rpc" })
   // Same ordering rule as above. Browsers may read the balance header.
@@ -204,6 +266,7 @@ export const rpcKeyed = new Elysia({ prefix: "/rpc" })
   )
   .onError(({ error, set }) => {
     if (error instanceof RateLimiterUnavailableError || error instanceof BillingUnavailableError) {
+      count("unavailable", error instanceof BillingUnavailableError ? "billing" : "redis");
       set.status = 503;
       set.headers["retry-after"] = String(billingConfig.unavailableRetryAfterSec);
       set.headers["content-type"] = "application/json";
@@ -214,6 +277,7 @@ export const rpcKeyed = new Elysia({ prefix: "/rpc" })
       });
     }
     if (error instanceof InsufficientCreditsError) {
+      count("rpc.out_of_credits");
       set.status = 402;
       set.headers["content-type"] = "application/json";
       return JSON.stringify({
@@ -236,24 +300,28 @@ export const rpcKeyed = new Elysia({ prefix: "/rpc" })
     if (!accountId) return rpcError(401, -32001, "unknown api key");
 
     const body = await request.arrayBuffer();
-    const counted = countCalls(new TextDecoder().decode(body), billingConfig.calls);
+    const counted = countCalls(new TextDecoder().decode(body), rpcConfig.calls);
     if (!counted.ok) return rpcError(400, counted.code, counted.message);
 
     // Throws InsufficientCreditsError (402) / BillingUnavailableError (503).
-    const spent = await leaseStore.spend(accountId, counted.calls);
+    const client = clientKey(request, getListeningServer());
+    const spent = await spendOrScan(accountId, key, client, counted.calls);
+    if (spent.lease + spent.balance < billingConfig.scan.lowBalance) {
+      // Running low: look for new payments off the request path, so a
+      // wallet that paid never sees a 402. Rationed by the scanner.
+      creditScanner.scan(accountId, key, client, "background").catch((error) => logError("scan.background", error));
+    }
 
-    let response: Response;
-    try {
-      response = await RpcService.proxy(request, upstream, body);
-    } catch {
-      await leaseStore.refund(accountId, counted.calls).catch(() => {});
+    const response = await forward(request, params.chain, upstream, body);
+    if (!response) {
+      await leaseStore.refund(accountId, counted.calls).catch((error) => logError("lease.refund", error));
       return rpcError(502, -32003, "upstream unavailable");
     }
     // Charge only when the upstream did the work (JSON-RPC errors like
     // `execution reverted` arrive as 200 and are charged).
     let refunded = 0;
     if (response.status >= 500 || response.status === 429) {
-      await leaseStore.refund(accountId, counted.calls).catch(() => {});
+      await leaseStore.refund(accountId, counted.calls).catch((error) => logError("lease.refund", error));
       refunded = counted.calls;
     }
     response.headers.set("x-credits-remaining", String(spent.lease + spent.balance + refunded));

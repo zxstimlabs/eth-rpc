@@ -7,6 +7,17 @@ import { dbHealthy, migrateDb } from "./db";
 import { leaseStore } from "./lib/billing";
 import { setListeningServer } from "./lib/client-id";
 import { billingConfig } from "./config/billing";
+import { logConfig } from "./config/log";
+import { flushSummary, logError, logStarted, unexpectedError } from "./lib/log";
+
+// Bugs that escape everything else: logged without their message (see
+// lib/log.ts), then the process exits and Docker restarts it.
+process.on("unhandledRejection", (error) => logError("process", error));
+process.on("uncaughtException", (error) => {
+  logError("process", error);
+  flushSummary();
+  process.exit(1);
+});
 
 // The rate limiter and billing fail closed without Redis, and billing keeps
 // its balances in Postgres, so refuse to start until both are reachable and
@@ -16,6 +27,9 @@ await connectRedis();
 await migrateDb();
 
 const app = new Elysia()
+  // Unexpected errors anywhere: logged privately, answered with a bare 500
+  // (never the error's message). Known failures fall through to the modules.
+  .onError({ as: "global" }, ({ code, error, route }) => unexpectedError(code, error, route))
   .use(openapi())
   .get("/", () => "Hello, World!")
   // For deploy checks and monitoring: 200 only if Redis and Postgres both
@@ -35,11 +49,16 @@ const app = new Elysia()
 setListeningServer(app.server);
 
 // Hand leases that went idle back to Postgres. Failures are retried on the
-// next tick; nothing is logged.
+// next tick (and only counted while Redis/Postgres are down).
 setInterval(() => {
-  leaseStore.returnIdle().catch(() => {});
+  leaseStore.returnIdle().catch((error) => logError("lease.return", error));
 }, billingConfig.lease.returnEveryMs);
 
-console.log(
-  `🦊 Elysia is running at http://${app.server?.hostname}:${app.server?.port}`
-);
+// Counted outcomes, once per window (lib/log.ts); the last window on shutdown.
+setInterval(() => flushSummary(), logConfig.summaryEveryMs);
+process.on("SIGTERM", () => {
+  flushSummary();
+  process.exit(0);
+});
+
+logStarted(app.server?.port ?? 8000);
