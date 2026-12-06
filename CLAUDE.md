@@ -14,6 +14,28 @@ A privacy-preserving [Elysia](https://elysiajs.com) / [Bun](https://bun.sh) JSON
 - Lint errors are instructions: fix the root cause. Never add `oxlint-disable`/`eslint-disable` comments or loosen `.oxlintrc.json`/`tsconfig.json` without asking.
 - When the user corrects the same mistake twice, ask them to run `/correct` (pstack; only the user can start it) to turn it into a check: architecture > types > lint rule in `tools/lint/agent-rules.js` whose message names the fix > test > docs.
 
+### Rule table
+
+Each rule and what enforces it. When the user corrects a mistake, fix it and add the rule here; a rule that's here but enforced only by "docs" and gets broken again is a repeat — enforce it at the highest level that works, in the same change. Drop a rule once its mistake can't happen.
+
+| Rule | Enforced by |
+|---|---|
+| Build rate limiters only with `clientRateLimit()`; per-client keys come from `clientKey()` (a bare `rateLimit()` shared one bucket, twice) | architecture (`src/lib/rate-limit.ts`, `src/lib/client-id.ts`) + `agent/no-bare-rate-limit` |
+| No `console.*`; log only through `src/lib/log.ts` (no IPs, keys, ids, URLs, messages) | `agent/no-console` + `log.test.ts` + smoke test (every app log line checked) |
+| Await rejection assertions: `await expectRejection(p, ErrorClass)`, never `expect(p).rejects` | types (`expectRejection` returns a promise → `no-floating-promises`) + `agent/no-expect-rejects` |
+| Decode untyped data (Redis replies, JSON) instead of casting | `typescript/no-unsafe-*`, `no-unsafe-type-assertion`; decoders in `src/lib/redis-reply.ts`, `src/test/fakes.ts` |
+| Layers: config → nothing, db → no lib/modules, lib → no modules, modules don't import each other; services framework-free | `no-restricted-imports` overrides in `.oxlintrc.json` |
+| Services are plain functions | `typescript/no-extraneous-class` |
+| `payments` never gets an account column; no timestamps/usage columns | `billing-accounts.test.ts` (row keys) + smoke test (column check) |
+| Keccak/memo vectors match the smoke test and rpc-pay-contracts | `keccak-calls.test.ts` + contract repo `test_memoVectors` |
+| Unreadable chain / Redis / Postgres → 503, never a false 402 or short balance | route and store tests + smoke test (Redis outage) |
+| Production credits mainnet payments only | architecture (CI writes `PAY_NETWORK` per branch; required at boot) |
+| Never smoke-test production | architecture (`smoke-test.sh` refuses stacks not ending in `-dev`) |
+| Lint clean before finishing | Stop hook + CI `lint` job |
+| No disable comments, no loosening `.oxlintrc.json`/`tsconfig.json` without asking | docs (judgment: needs a human) |
+| A new env var goes into `.env.example`, both test envs and the workflow's `.env` writer | docs (hand-synced; not yet a repeated mistake) |
+| Actions pinned to commit SHAs; secrets over stdin, never argv or logs | docs |
+
 ## Commands
 
 ```bash
