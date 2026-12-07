@@ -6,6 +6,7 @@
  */
 
 import { beforeAll, describe, expect, test } from "bun:test";
+import { migrateDb } from "../db";
 import { ops } from "../modules/ops";
 import * as OpsService from "../modules/ops/service";
 import { redis } from "../lib/redis";
@@ -20,6 +21,7 @@ const HOUR = 3_600_000;
 
 beforeAll(async () => {
   await redis.connect();
+  await migrateDb(); // test files run in any order; this one may be first on a fresh database
 });
 
 /** The number at `path` (dot-separated) in a snapshot. */
