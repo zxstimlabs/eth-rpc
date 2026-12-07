@@ -4,6 +4,7 @@
 .claude
 node_modules
 build
+cli
 deploy
 docs
 *.md

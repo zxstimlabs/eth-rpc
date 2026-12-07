@@ -3,7 +3,7 @@
   "options": {
     "typeAware": true
   },
-  "plugins": ["typescript", "unicorn", "import", "oxc"],
+  "plugins": ["typescript", "unicorn", "import", "oxc", "react"],
   "jsPlugins": ["./tools/lint/agent-rules.js"],
   "categories": {
     "correctness": "error",
@@ -29,7 +29,10 @@
     "import/no-cycle": "error",
     "agent/no-expect-rejects": "error",
     "agent/no-bare-rate-limit": "error",
-    "agent/no-console": "error"
+    "agent/no-console": "error",
+    // JSX (only in cli/) compiles with the automatic runtime ("jsx": "react-jsx"
+    // in cli/tsconfig.json), so files with JSX don't need React in scope.
+    "react/react-in-jsx-scope": "off"
   },
   "overrides": [
     {
@@ -185,6 +188,22 @@
               {
                 "group": ["../rpc", "../rpc/**", "**/modules/rpc", "**/modules/rpc/**", "../account", "../account/**", "**/modules/account", "**/modules/account/**"],
                 "message": "Modules don't import each other. Move the shared code to src/lib, or have src/index.ts pass it in (see OpsDeps)."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["cli/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/src/lib", "**/src/lib/**", "**/src/modules/**", "**/src/config/**", "**/src/db", "**/src/db/**", "**/src/index", "**/src/test/**"],
+                "message": "The CLI reads the server only over GET /stats (cli/src/snapshot.ts decodes it). Server code pulls in Redis, Postgres and required env vars."
               }
             ]
           }

@@ -22,6 +22,7 @@ Each rule and what enforces it. When the user corrects a mistake, fix it and add
 |---|---|
 | Build rate limiters only with `clientRateLimit()`; per-client keys come from `clientKey()` (a bare `rateLimit()` shared one bucket, twice) | architecture (`src/lib/rate-limit.ts`, `src/lib/client-id.ts`) + `agent/no-bare-rate-limit` |
 | No `console.*`; log only through `src/lib/log.ts` (no IPs, keys, ids, URLs, messages) | `agent/no-console` + `log.test.ts` + smoke test (every app log line checked) |
+| The ops CLI (`cli/`) reads the server only over `GET /stats`, never imports server code, keeps nothing on disk | lint (`cli/**` override in `.oxlintrc.json`) + `cli/test` + docs (no local history) |
 | Ops view: counts and sums only, completed buckets only (RPC load per minute, the rest per hour), its own `127.0.0.1` port, never the public app | architecture (`src/lib/stats.ts`, separate listener in `src/index.ts`, compose binds 127.0.0.1) + `stats.test.ts`, `ops.test.ts` + smoke test (public port 404s `/stats`, binding, no IP/key/id/memo/URL in it) |
 | Await rejection assertions: `await expectRejection(p, ErrorClass)`, never `expect(p).rejects` | types (`expectRejection` returns a promise → `no-floating-promises`) + `agent/no-expect-rejects` |
 | Decode untyped data (Redis replies, JSON) instead of casting | `typescript/no-unsafe-*`, `no-unsafe-type-assertion`; decoders in `src/lib/redis-reply.ts`, `src/test/fakes.ts` |
@@ -47,6 +48,8 @@ bun run lint                             # oxlint --type-aware --type-check (~0.
 bun run test:lint-rules                  # RuleTester suites for tools/lint/agent-rules.js (Node 22+: RuleTester refuses Bun)
 bun run build                            # compile to a standalone binary (./build/zxstim-rpc)
 bun run db:generate                      # schema change → new SQL migration in ./drizzle (commit it)
+cd cli && bun install && bun test        # the ops CLI (zxrpc): own package, no Redis/Postgres; run its tests locally
+cd cli && bun run build                  # → cli/dist/zxrpc
 ```
 
 - **Single test file:** `bun --env-file=.env.local test src/test/rpc.test.ts`
@@ -83,6 +86,7 @@ Copy `src/modules/rpc/index.ts` when adding a module:
 - `src/lib/` — cross-module helpers (`client-id.ts`, `redis.ts`, `redis-rate-limit.ts`, `calls.ts`, `free-quota.ts`, `keccak.ts`, `ident.ts`, `log.ts`, `stats.ts`, `upstreams.ts`, `billing/`).
 - `src/db/` — Drizzle schema + Bun SQL client (`drizzle-orm/bun-sql`, no extra Postgres package). Migrations in `drizzle/` are generated (`bun run db:generate`), committed, copied into the image and applied at startup by `migrateDb()`. Migrations only move forward and a rollback runs the previous image against the new schema, so keep schema changes backward-compatible.
 - `Dockerfile` (deps → test → build → distroless `runtime` with `drizzle/`), `deploy/compose.yaml` (app + Redis 8.12 + Postgres 19, app on `127.0.0.1:${HOST_PORT:-8001}`), `deploy/compose.test.yaml` (tests + throwaway Redis and Postgres).
+- `cli/` — `zxrpc`, the operator's ops CLI ([cli/README.md](cli/README.md)): incur commands (`status`, `load`, `check`, `watch`) and an Ink 8 dashboard over `GET /stats`. A separate package (own `package.json`, `bun.lock`, `tsconfig.json`, `bunfig.toml` with `[test] root = "test"`), not a workspace, so the server's install, image and tests don't see it (`.dockerignore` drops it; the root `bun test` only looks in `src`). The root `bun run lint` does lint it, type-aware against `cli/node_modules`, so `bun install` in `cli/` first (CI's lint job does). JSX uses the automatic runtime; the React lint plugin (hooks, keys, purity) is on, so the dashboard reads a poller through `useSyncExternalStore` instead of setting state in effects. `/stats` is its whole contract: decode it in `cli/src/snapshot.ts` (zod) and bump the server's `schema` when a field changes meaning.
 
 ### Billing (`src/lib/billing/`, `src/modules/account/`)
 

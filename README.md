@@ -70,6 +70,7 @@ src/
 │   └── ops/              # GET /stats on its own port (:8100), never public (controller + service)
 └── test/                 # bun:test suites; expect.ts (expectRejection) and fakes.ts (typed mocks/decoders)
 drizzle/                  # Generated SQL migrations (committed), applied at startup
+cli/                      # zxrpc, the ops CLI (incur + Ink): its own package, reads only GET /stats
 tools/lint/               # agent-rules.js: our own Oxlint rules (agent/*), with RuleTester tests
 .oxlintrc.json            # Oxlint config: type-aware, correctness + suspicious as errors, layer boundaries
 .claude/                  # Claude Code hooks: lint each edited file, full lint before stopping
@@ -273,7 +274,9 @@ One JSON object per line; nothing in them identifies a client:
 `GET /stats` answers on a second port (`8100` in the container), published on the server's `127.0.0.1` only (production `8101`, develop `8102`) and never behind nginx. On production, `tailscale serve` puts it on the tailnet, so the operator's devices can reach it and nothing else can (`tag:ci` may only reach SSH):
 
 ```bash
-curl -s http://zxstim-rpc.tail2e11cd.ts.net:8101/stats | jq      # from any of your tailnet devices
+zxrpc                                                            # the live dashboard (cli/, see below)
+zxrpc status                                                     # or one snapshot, summarized
+curl -s http://zxstim-rpc.tail2e11cd.ts.net:8101/stats | jq      # or the raw counts, from any of your tailnet devices
 ```
 
 One-time setup on the server (survives reboots; `tailscale serve status` shows it, `tailscale serve --http=8101 off` removes it):
@@ -346,6 +349,15 @@ Only **completed** minutes and hours are shown: the current ones stay hidden unt
 Upstream usage per hour ≈ the sum of `rpc.calls.*` plus `scan.upstream_calls`.
 
 **For a CLI or dashboard built on it:** poll every 30–60 s (nothing changes faster), show `health`, the last minute's calls and status classes, `freeCallsToday` against its `limit`, and the hourly trends. Keep no history on disk finer than hourly, or the client rebuilds the timeline the server refuses to keep. It needs no account secret or API key; the endpoint has no authentication beyond tailnet membership.
+
+### The ops CLI: `zxrpc` (`cli/`)
+
+`cli/` is the operator's client for this view, built with incur and Ink 8: a live dashboard in a terminal (`zxrpc`), and `status`, `load` and `check` for scripts and agents (`--json`, MCP). It's its own package (own `package.json` and lockfile, not in the image) and talks to the server only through `/stats`. Install and commands: [cli/README.md](cli/README.md).
+
+```bash
+cd cli && bun install && bun run build && cp dist/zxrpc ~/.local/bin/
+zxrpc check || echo "zxstim-rpc needs a look"    # exit 1: unreachable, Redis or Postgres down (--strict: warnings too)
+```
 
 ## Deployment note — client IPs behind nginx
 
