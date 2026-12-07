@@ -92,7 +92,10 @@ describe("FreeQuota", () => {
     expect(await quota.take("c", 3, LATE)).toMatchObject({ ok: false, limit: "total", retryAfterSec: 60 });
     expect(await quota.take("c", 2, LATE)).toMatchObject({ ok: true }); // exactly 12
     expect((await quota.take("d", 1, LATE)).ok).toBe(false);
+    expect(await quota.totalOn(LATE)).toBe(12); // the operator's view of the shared total
     expect(await quota.take("d", 1, NEXT_DAY)).toMatchObject({ ok: true });
+    expect(await quota.totalOn(NEXT_DAY)).toBe(1);
+    expect(await makeQuota("never-used").totalOn(LATE)).toBe(0);
   });
 
   test("every counter expires: minute keys with the window, day keys after midnight", async () => {

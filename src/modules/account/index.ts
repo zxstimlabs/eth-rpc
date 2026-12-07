@@ -26,6 +26,7 @@ import { BillingUnavailableError } from "../../lib/billing";
 import { normalizeHex32, parseHex32 } from "../../lib/keccak";
 import { billingConfig } from "../../config/billing";
 import { count } from "../../lib/log";
+import { stat } from "../../lib/stats";
 import type { RegisterOutcome } from "../../lib/billing/accounts";
 import * as AccountService from "./service";
 import { credential } from "./service";
@@ -85,7 +86,9 @@ export const account = new Elysia({ prefix: "/v1" })
         set.status = 400;
         return { error: "key must be 32 bytes of hex" };
       }
-      const { status, body: reply } = REGISTER_REPLIES[await AccountService.registerKey(secret, key)];
+      const outcome = await AccountService.registerKey(secret, key);
+      stat("account.register", outcome); // ops stats, hourly only
+      const { status, body: reply } = REGISTER_REPLIES[outcome];
       set.status = status;
       return reply;
     },

@@ -41,6 +41,7 @@ import {
 import { countCalls } from "../../lib/calls";
 import { FreeQuota, type FreeLimit } from "../../lib/free-quota";
 import { count, logError } from "../../lib/log";
+import { observeUpstream, stat, upstreamFinished, upstreamStarted } from "../../lib/stats";
 import { keyHashOf, parseHex32 } from "../../lib/keccak";
 import { upstreamFor } from "../../lib/upstreams";
 import { billingConfig } from "../../config/billing";
@@ -65,22 +66,32 @@ const rpcError = (
   });
 
 /**
- * Forward to the upstream, counting its failures per chain (lib/log.ts:
- * counts only). Unreachable → a JSON-RPC 502 rather than a thrown error.
+ * Forward `calls` JSON-RPC calls to the upstream. Counted, never logged per
+ * request: the calls per route and chain, the response time and requests in
+ * flight (ops stats, lib/stats.ts), and upstream failures per chain (also in
+ * the log's hourly summary). Unreachable → null (the caller answers 502).
  */
 const forward = async (
   request: Request,
+  route: "keyless" | "billed",
   chain: string,
   upstream: string,
-  body: ArrayBuffer
+  body: ArrayBuffer,
+  calls: number
 ): Promise<Response | null> => {
+  stat("rpc.calls", `${route}.${chain}`, calls);
+  upstreamStarted();
+  const started = performance.now();
   let response: Response;
   try {
     response = await RpcService.proxy(request, upstream, body);
   } catch {
     count("rpc.upstream", `${chain}.unreachable`);
     return null;
+  } finally {
+    upstreamFinished();
   }
+  observeUpstream(chain, performance.now() - started);
   if (response.status >= 500) count("rpc.upstream", `${chain}.5xx`);
   else if (response.status === 429) count("rpc.upstream", `${chain}.429`);
   return response;
@@ -191,7 +202,7 @@ export const rpc = new Elysia({ prefix: "/rpc" })
         ...free,
       });
     }
-    const response = await forward(request, params.chain, upstream, body);
+    const response = await forward(request, "keyless", params.chain, upstream, body, counted.calls);
     if (!response) return rpcError(502, -32003, "upstream unavailable", free);
     for (const [name, value] of Object.entries(free)) response.headers.set(name, value);
     return response;
@@ -281,7 +292,7 @@ export const rpcKeyed = new Elysia({ prefix: "/rpc" })
       creditScanner.scan(accountId, key, client, "background").catch((error) => logError("scan.background", error));
     }
 
-    const response = await forward(request, params.chain, upstream, body);
+    const response = await forward(request, "billed", params.chain, upstream, body, counted.calls);
     if (!response) {
       await leaseStore.refund(accountId, counted.calls).catch((error) => logError("lease.refund", error));
       return rpcError(502, -32003, "upstream unavailable");

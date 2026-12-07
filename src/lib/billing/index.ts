@@ -12,6 +12,7 @@ import { AccountStore } from "./accounts";
 import { ChainPayments } from "./chain";
 import { LeaseStore } from "./leases";
 import { CreditScanner } from "./scanner";
+import { billingTotals } from "./totals";
 
 const upstream = (chain: string): string => {
   const url = upstreamFor(chain);
@@ -60,3 +61,6 @@ export const creditScanner = new CreditScanner(redis, db, accountStore, leaseSto
 });
 
 export { BillingUnavailableError, InsufficientCreditsError } from "./errors";
+
+/** Sums over all accounts, keys and payments (the ops view). */
+export const readBillingTotals = () => billingTotals(db);

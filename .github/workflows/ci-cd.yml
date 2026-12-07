@@ -128,7 +128,9 @@ jobs:
           context: .
           target: runtime
           push: true
-          build-args: BUN_VERSION=${{ env.BUN_VERSION }}
+          build-args: |
+            BUN_VERSION=${{ env.BUN_VERSION }}
+            REVISION=${{ github.sha }}
           tags: |
             ${{ steps.ref.outputs.image }}
             ${{ env.IMAGE_NAME }}:${{ github.ref_name }}

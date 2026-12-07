@@ -30,6 +30,7 @@ import type { PayContract } from "../../config/billing";
 import { keccakHex } from "../keccak";
 import { BillingUnavailableError } from "./errors";
 import { count } from "../log";
+import { stat } from "../stats";
 
 /** RpcPay records ETH payments with token = address(0). */
 export const ETH_TOKEN = "0x0000000000000000000000000000000000000000";
@@ -249,6 +250,7 @@ export class ChainPayments implements PaymentSource {
 
   /** One JSON-RPC call; returns its (string) result. */
   private async call(url: string, method: string, params: unknown[]): Promise<string> {
+    stat("scan.upstream_calls");
     try {
       const response = await fetch(url, {
         method: "POST",

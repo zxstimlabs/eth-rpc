@@ -26,10 +26,15 @@
  *
  * Docker stamps each line with the time it was written; hourly summaries
  * and once-per-window errors keep that from saying anything about requests.
+ *
+ * Every `count` and error also goes to the ops stats (stats.ts), the
+ * operator's in-memory view, which counts successes too.
  */
 
 import { BillingUnavailableError, InsufficientCreditsError } from "./billing/errors";
+import { LOOKS_PRIVATE, safeIdent as safe } from "./ident";
 import { RateLimiterUnavailableError } from "./redis-rate-limit";
+import { stat } from "./stats";
 
 /** Counted outcomes. Labels are closed vocabularies too (see `count`). */
 export type Metric =
@@ -44,18 +49,6 @@ export type Metric =
   | "error.repeated"; //         label: where (repeats of an already-logged error)
 
 type Fields = Record<string, string | number | string[] | Record<string, number>>;
-
-const IDENT = /^[A-Za-z0-9_.:/-]{1,64}$/;
-/**
- * Long hex (keys, hashes, memos, addresses) or anything shaped like an IPv4
- * or IPv6 address ("::", or 3+ hex groups and colons; a stack frame's
- * "file:line:col" has only two colons).
- */
-const LOOKS_PRIVATE = /[0-9a-fA-F]{16,}|\d{1,3}(\.\d{1,3}){3}|::|(?:[0-9a-fA-F]{1,4}:){3,}/;
-
-/** A string value that's safe to write, or undefined. */
-const safe = (value: unknown): string | undefined =>
-  typeof value === "string" && IDENT.test(value) && !LOOKS_PRIVATE.test(value) ? value : undefined;
 
 let sink = (line: string) => {
   process.stdout.write(`${line}\n`);
@@ -85,11 +78,15 @@ export const logStarted = (port: number) => write("started", { port });
 const counts = new Map<string, number>();
 let windowStart = Date.now();
 
-/** Count one outcome. A label that isn't a safe identifier is dropped (counted unlabeled). */
+/**
+ * Count one outcome, for the hourly summary and the ops stats (stats.ts). A
+ * label that isn't a safe identifier is dropped (counted unlabeled).
+ */
 export const count = (metric: Metric, label?: string | number) => {
   const tag = safe(label === undefined ? undefined : String(label));
   const key = tag ? `${metric}.${tag}` : metric;
   counts.set(key, (counts.get(key) ?? 0) + 1);
+  stat(metric, tag);
 };
 
 /** Write the window's counts (if any) and start a new window. */
@@ -146,6 +143,7 @@ export const logError = (where: string, error: unknown) => {
     count("failed", place);
     return;
   }
+  stat("errors", place);
   const err = error instanceof Error ? error : new Error("non-error thrown");
   const name = safe(err.name) ?? "Error";
   const code = codeOf(err);

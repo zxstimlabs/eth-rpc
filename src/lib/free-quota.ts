@@ -20,7 +20,7 @@
 
 import type { RedisClient } from "bun";
 import { RedisRateLimitContext, runFailClosed } from "./redis-rate-limit";
-import { intTriple } from "./redis-reply";
+import { int, intTriple, strOrNull } from "./redis-reply";
 
 export type FreeLimit = "minute" | "day" | "total";
 
@@ -113,6 +113,19 @@ export class FreeQuota {
     if (!limit) return { ok: true, dayRemaining };
     const retryMs = limit === "minute" ? (minuteTtl > 0 ? minuteTtl : minuteMs) : msToMidnight;
     return { ok: false, limit, retryAfterSec: Math.max(1, Math.ceil(retryMs / 1000)), dayRemaining };
+  }
+
+  /**
+   * Calls served free so far on `now`'s UTC day, across every client: the
+   * shared total. For the operator's ops view only; never put it in a
+   * client's response (it would reveal the service's traffic).
+   */
+  async totalOn(now = Date.now()): Promise<number> {
+    const day = new Date(now).toISOString().slice(0, 10);
+    const reply = await runFailClosed(this.client, this.options.timeoutMs, this.reconnect, async () =>
+      strOrNull(await this.client.send("GET", [`${this.options.prefix}total:${day}`]))
+    );
+    return reply === null ? 0 : int(reply);
   }
 
   /** Delete every counter (tests). */

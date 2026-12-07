@@ -85,9 +85,16 @@ services:
       # Client IP comes from nginx's X-Real-IP. Safe only because the port
       # below is bound to 127.0.0.1, so nothing but the host can connect.
       TRUST_PROXY: "1"
-    # Localhost only; nginx on the host terminates TLS and proxies here.
+      # The ops listener (src/modules/ops) accepts Docker's port forward;
+      # the second port below publishes it on the host's 127.0.0.1 only.
+      OPS_HOST: 0.0.0.0
     ports:
+      # Localhost only; nginx on the host terminates TLS and proxies here.
       - "127.0.0.1:${HOST_PORT:-8001}:8000"
+      # The operator's ops view (GET /stats): localhost only, never behind
+      # nginx. On production, `tailscale serve` puts it on the tailnet
+      # (README "Monitoring"). Never publish it on a public address.
+      - "127.0.0.1:${OPS_HOST_PORT:-8101}:8100"
     depends_on:
       redis:
         condition: service_healthy

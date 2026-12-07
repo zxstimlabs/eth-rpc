@@ -18,6 +18,7 @@ import { accounts, payments } from "../../db/schema";
 import { memoOf } from "../keccak";
 import { ETH_TOKEN, type FoundPayment, type PaymentSource } from "./chain";
 import { dbOp } from "./errors";
+import { stat } from "../stats";
 
 export type CreditResult = {
   /** Credits added by this scan (0 if nothing new). */
@@ -77,23 +78,26 @@ export const creditPayments = async (
     });
   }
 
-  const credited = await dbOp(() =>
+  const { credits, paid } = await dbOp(() =>
     db.transaction(async (tx) => {
       const inserted = await tx
         .insert(payments)
         .values(rows)
         .onConflictDoNothing()
         .returning({ credits: payments.credits });
-      const credits = inserted.reduce((sum, row) => sum + row.credits, 0);
-      if (inserted.length === 0) return 0; // a concurrent scan got there first
+      const sum = inserted.reduce((total, row) => total + row.credits, 0);
+      if (inserted.length === 0) return { credits: 0, paid: 0 }; // a concurrent scan got there first
       const updated = await tx
         .update(accounts)
-        .set({ balance: sql`${accounts.balance} + ${credits}` })
+        .set({ balance: sql`${accounts.balance} + ${sum}` })
         .where(eq(accounts.id, accountId))
         .returning({ id: accounts.id });
       if (updated.length === 0) throw new Error("account missing"); // rolls back
-      return credits;
+      return { credits: sum, paid: inserted.length };
     })
   );
-  return { credited, failed };
+  // Ops stats (hourly totals only): how many payments, and what they bought.
+  stat("credited", "payments", paid);
+  stat("credited", "credits", credits);
+  return { credited: credits, failed };
 };

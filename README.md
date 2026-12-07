@@ -47,7 +47,8 @@ src/
 ├── config/
 │   ├── rpc.ts            # Rate limits, the free allowance, batch cap, blocked methods. Never client-supplied.
 │   ├── billing.ts        # Pricing, RpcPay contracts, scans, lease sizes, key limits
-│   └── log.ts            # Log summary window
+│   ├── log.ts            # Log summary window
+│   └── ops.ts            # Ops listener port, stats windows, latency buckets
 ├── db/
 │   ├── schema.ts         # Drizzle schema: accounts, api_keys (+ sealed view keys), payments (credited)
 │   └── index.ts          # Bun SQL client + Drizzle, migrateDb(), dbHealthy()
@@ -55,15 +56,18 @@ src/
 │   ├── client-id.ts      # Salted SHA-256 hash of the client's IP bucket (IPv6: /64), the rate-limit key
 │   ├── calls.ts          # Count and check the JSON-RPC calls in a body (both routes)
 │   ├── free-quota.ts     # The free allowance: calls per client per minute/day, daily total
+│   ├── ident.ts          # The one check for what the log and the stats may write: short, non-private identifiers
 │   ├── keccak.ts         # Ethereum keccak256: account ids, key hashes, view keys, memos, sealing
 │   ├── log.ts            # Privacy-safe operational log: errors without messages, hourly counts
+│   ├── stats.ts          # Ops stats: in-memory counts per minute (RPC load) and hour, completed buckets only
 │   ├── redis.ts          # Shared Redis client
 │   ├── redis-rate-limit.ts
 │   ├── upstreams.ts      # Chain path → upstream URL
 │   └── billing/          # Leases (hot path), accounts/keys, scans + crediting, RpcPay/Chainlink reads
 ├── modules/
 │   ├── rpc/              # JSON-RPC proxy: keyless and billed routes (controller + service)
-│   └── account/          # /v1 key registration, balance (controller + service)
+│   ├── account/          # /v1 key registration, balance (controller + service)
+│   └── ops/              # GET /stats on its own port (:8100), never public (controller + service)
 └── test/                 # bun:test suites; expect.ts (expectRejection) and fakes.ts (typed mocks/decoders)
 drizzle/                  # Generated SQL migrations (committed), applied at startup
 tools/lint/               # agent-rules.js: our own Oxlint rules (agent/*), with RuleTester tests
@@ -76,7 +80,7 @@ tools/lint/               # agent-rules.js: our own Oxlint rules (agent/*), with
 The app follows Elysia's recommended **feature-based module** pattern ([MVC guide](https://elysiajs.com/patterns/mvc.html)): each feature lives under `src/modules/<feature>/` with a controller (`index.ts`) and a service (`service.ts`).
 
 - **Controller (`index.ts`)** — an Elysia instance that owns the prefix, mounts plugins (`@elysiajs/cors`, `elysia-rate-limit`), and registers routes. Route handlers are thin wrappers that delegate to the service.
-- **Service (`service.ts`)** — an abstract class of static methods with no Elysia dependency, which makes it trivial to unit-test without spinning up an HTTP server.
+- **Service (`service.ts`)** — plain exported functions with no Elysia dependency, which makes them trivial to unit-test without spinning up an HTTP server.
 - **Root app (`src/index.ts`)** — imports each module and mounts it via `.use(module)`. Adding a new feature = add a new folder under `modules/` and one `.use()` call.
 - **Per-feature config (`src/config/`)** — server-side defaults (rate-limit budgets, timeouts) kept out of the controllers. These are applied server-side and never accepted from the client.
 
@@ -242,6 +246,7 @@ The goal across the whole app is: **the upstream RPC provider cannot distinguish
 - **No request logging — only a privacy-safe operational log.** No access logs, no request/response bodies, nothing per request. The app writes (`src/lib/log.ts`) a startup line, unexpected errors as class name + code + stack frames — **never the message**, which can embed query values or upstream URLs holding provider keys — at most once per kind per hour, and an hourly summary of counts. Field and metric names are closed lists, and any value that looks like a key, hash or IP is dropped. Postgres runs with `log_min_error_statement=panic` (never logs query text) and no connection logging.
 - **Billing state only, no client data, at rest.** Postgres holds account ids, API key hashes with sealed view keys (unreadable without the API key), balances and credited payments (chain, memo, amount) — digests and numbers. No IPs, no timestamps, no request records, no wallet addresses, and nothing links a payment to an account. Redis holds salted-hash rate-limit and scan-rationing counters (each expiring with its window: a minute, or the end of the UTC day for the daily ones), credit leases, and a key-hash cache, in memory only.
 - **IPs are not stored in plaintext.** The rate limiter stores salted hashes only; the salt is in-process memory and dies with the process.
+- **The operator's ops view counts, it doesn't record.** In-memory counts (lost on restart), served on a port nginx never reaches; only completed minutes (RPC load) and hours (everything else) are shown, so it never becomes a timeline of individual requests. See [Monitoring](#monitoring--the-ops-view).
 - **Customer headers are dropped, not passed through.** `RpcService.proxy` uses an allowlist (not a denylist), so new browser fingerprinting headers are blocked by default.
 - **User-Agent is overwritten.** Every outbound request carries `zxstim-rpc/1.0` regardless of what the customer sent.
 
@@ -263,6 +268,85 @@ One JSON object per line; nothing in them identifies a client:
 - `summary` — counts for the past hour, written only if something happened (also on shutdown): `rpc.upstream.<chain>.<5xx|429|unreachable>`, `rpc.free.limited.<minute|day|total>`, `rpc.out_of_credits`, `unavailable.<redis|billing>`, `scan.<scanned|recent|rationed>`, `scan.chain_failed.<chainId>`, `failed.<where>`, `error.repeated.<where>`.
 - Where it's kept: Docker's `json-file` driver writes the app's stdout to a file on the server, capped at 2 × 1 MB (oldest dropped), and deletes it when the container is replaced, i.e. on every deploy. A restart after a crash keeps it.
 
+## Monitoring — the ops view
+
+`GET /stats` answers on a second port (`8100` in the container), published on the server's `127.0.0.1` only (production `8101`, develop `8102`) and never behind nginx. On production, `tailscale serve` puts it on the tailnet, so the operator's devices can reach it and nothing else can (`tag:ci` may only reach SSH):
+
+```bash
+curl -s http://zxstim-rpc.tail2e11cd.ts.net:8101/stats | jq      # from any of your tailnet devices
+```
+
+One-time setup on the server (survives reboots; `tailscale serve status` shows it, `tailscale serve --http=8101 off` removes it):
+
+```bash
+tailscale serve --bg --http=8101 http://127.0.0.1:8101
+```
+
+**What it may show, and what it never will.** Counts and sums, never who: no IPs (even hashed), keys, account ids, memos, URLs or paths (responses are counted by route template, `/rpc/:chain/:key`, never by path). Time resolution is limited on purpose, because at low traffic a fine timeline of rare events is nearly a request log ("a balance read, then a payment credited, in the same second"), and that payment ↔ account link is exactly what billing never records:
+
+| Data | Resolution |
+|---|---|
+| RPC load: calls per route and chain, upstream outcomes and latency, status classes, peak in flight | per minute (last 60) and per hour |
+| Account operations, scans, credited payments, free-tier limits, 402s/503s, errors | per hour only (last 24) |
+| `freeCallsToday` (the shared free total) | read at most once a minute |
+| `billing` (sums over accounts, keys, payments) | read at most once an hour |
+
+Only **completed** minutes and hours are shown: the current ones stay hidden until they end, so polling faster sees nothing new. Counts live in process memory and reset on every restart and deploy; `startedAt` says where coverage begins. For month-long trends, use the upstream's own dashboard (Alchemy counts production and develop together, which is the number that actually limits you).
+
+**Response** (`schema` changes only when a field changes meaning or goes away; new fields and metrics may appear at any time):
+
+```json
+{
+  "schema": 1,
+  "service": "zxstim-rpc",
+  "version": "e30db68c3a1f",
+  "now": "2026-12-07T14:03:27.000Z",
+  "startedAt": "2026-12-07T08:12:40.000Z",
+  "health": { "redis": true, "postgres": true },
+  "freeCallsToday": { "used": 1234, "limit": 20000, "asOf": "2026-12-07T14:03:02.000Z" },
+  "billing": {
+    "accounts": 12,
+    "keys": { "active": 20, "revoked": 1 },
+    "credits": { "balance": 1230000, "leased": 5000 },
+    "payments": { "count": 7, "credits": 700000 },
+    "asOf": "2026-12-07T14:00:05.000Z"
+  },
+  "minutes": [
+    { "start": "2026-12-07T14:02:00.000Z", "peakInFlight": 3,
+      "counts": { "rpc.calls.keyless.base": 120, "rpc.http.keyless.2xx": 40, "rpc.latency.base.le250": 38, "rpc.latency.base.le500": 2 } }
+  ],
+  "hours": [
+    { "start": "2026-12-07T13:00:00.000Z", "peakInFlight": 9,
+      "counts": { "account.register.created": 2, "http.account.balance.200": 5, "rpc.calls.billed.ethereum": 900, "rpc.http.billed.200": 300, "scan.scanned": 5 } }
+  ]
+}
+```
+
+- `version` — the commit the image was built from (`dev` locally). `health` — Redis and Postgres answering now. `freeCallsToday`, `billing` — `null` while their store is down (or the read failed). `billing.credits.leased` is what moved into Redis leases, partly spent since: unspent credits ≤ `balance + leased`.
+- `minutes` — the last 60 completed minutes, oldest first (fewer just after a start); quiet minutes appear with empty `counts`. `hours` — the same for the last 24 hours. `peakInFlight` — most upstream requests open at once.
+- `counts` — `"<metric>.<label>"` → count; a metric that counted nothing is absent. Per minute, only the `rpc.calls`, `rpc.http`, `rpc.latency` and `rpc.upstream` metrics, with `rpc.http` statuses as classes (`2xx`/`4xx`/`5xx`). Per hour, everything:
+
+| Metric | Labels | What |
+|---|---|---|
+| `rpc.calls` | `<keyless\|billed>.<chain>` | JSON-RPC calls sent upstream (a batch of N counts N) |
+| `rpc.http` | `<keyless\|billed>.<status>` | responses on `/rpc/{chain}` and `/rpc/{chain}/{key}` |
+| `rpc.latency` | `<chain>.<le50\|le100\|le250\|le500\|le1000\|le2500\|le5000\|le10000\|inf>` | upstream response time histogram (ms) |
+| `rpc.upstream` | `<chain>.<5xx\|429\|unreachable>` | upstream failures |
+| `rpc.free.limited` | `minute\|day\|total` | keyless requests refused by the free allowance |
+| `rpc.out_of_credits` | — | billed requests answered 402 |
+| `http` | `<account.register\|account.revoke\|account.balance\|health\|other>.<status>` | every other response (`other` includes unknown paths) |
+| `account.register` | `created\|exists\|revoked\|conflict\|limit` | key registrations by outcome |
+| `scan` | `scanned\|recent\|rationed` | payment scans |
+| `scan.chain_failed`, `scan.wrong_chain` | chain id | chains a scan couldn't read |
+| `scan.upstream_calls` | — | JSON-RPC calls scans made (they spend the upstream quota too) |
+| `credited` | `payments\|credits` | payments credited, and the credits they bought |
+| `unavailable` | `redis\|billing` | 503s served |
+| `failed`, `errors`, `error.repeated` | where | background failures; unexpected errors (bugs, details in the log) |
+
+Upstream usage per hour ≈ the sum of `rpc.calls.*` plus `scan.upstream_calls`.
+
+**For a CLI or dashboard built on it:** poll every 30–60 s (nothing changes faster), show `health`, the last minute's calls and status classes, `freeCallsToday` against its `limit`, and the hourly trends. Keep no history on disk finer than hourly, or the client rebuilds the timeline the server refuses to keep. It needs no account secret or API key; the endpoint has no authentication beyond tailnet membership.
+
 ## Deployment note — client IPs behind nginx
 
 The app sits behind nginx (TLS) and Docker, so its TCP peer is never the real client. With `TRUST_PROXY=1` (set in `deploy/compose.yaml`) the rate limiter keys on the `X-Real-IP` header that nginx overwrites with `$remote_addr`. That is only safe because the container port is bound to `127.0.0.1`, so clients can't reach the app directly and forge the header. If a CDN proxy is ever added in front of nginx, nginx must restore the real client IP first (e.g. `real_ip_header CF-Connecting-IP` plus the CDN's ranges), or every client collapses into the CDN's addresses.
@@ -278,12 +362,12 @@ The app sits behind nginx (TLS) and Docker, so its TCP peer is never the real cl
 | push `main` | test → build → deploy | GitHub env **production** → stack `zxstim-rpc` on `127.0.0.1:8001` (nginx: `rpc.zxstim.com`, `api.unitmetal.com`) |
 
 - **Image:** `ghcr.io/zxstimlabs/eth-rpc:<commit-sha>` (+ `:<branch>`), built from the `Dockerfile` `runtime` target (binary + SQL migrations). It contains no secrets.
-- **Stack:** app + Redis 8.12 + Postgres 19 (`deploy/compose.yaml`), on a private network; only the app's port is published, on `127.0.0.1`.
+- **Stack:** app + Redis 8.12 + Postgres 19 (`deploy/compose.yaml`), on a private network; only the app's ports are published, on `127.0.0.1` (the public app, and the ops view on port + 100).
 - **Secrets** (the six `*_RPC_URL`) live in the GitHub environment and only reach the server at deploy time, as `/opt/<stack>/.env` (mode 600). The **Postgres password** is generated on the server by `deploy.sh` into `/opt/<stack>/db.env` (mode 600) once per stack and never leaves it. Don't delete production's `db.env`: the data volume was initialised with it.
 - **Access:** the runner joins Tailscale with a per-environment OIDC credential (no stored secret) as `tag:ci`, which the tailnet policy lets reach only `tag:server`'s SSH, as user `deploy`. The server has no public SSH.
-- **develop smoke test** (`deploy/smoke-test.sh`, refuses non-dev stacks): `/health`; every chain returns its correct chain id (catches wrong or swapped secrets); CORS preflight; per-client rate-limit counting in Redis (no raw IPs, 60s expiry, persistence off); billing end to end (an unpaid account's balance read scans RpcPay on Ethereum, Base and Arbitrum and finds nothing, its key gets 402; the public test account gets credits written into Postgres (a real payment to a public account would be credits for anyone), spends them, reads its balance; no IPs, secrets, keys, view keys or looked-up memos in Postgres; Postgres logging off); the free allowance counts calls and refuses `debug_*`; a Redis outage → 503 + `Retry-After`, then recovery with the lost lease refunded; every app log line is a safe JSON event (startup first, no errors) with no client IP, key, memo or URL in it.
+- **develop smoke test** (`deploy/smoke-test.sh`, refuses non-dev stacks): `/health`; every chain returns its correct chain id (catches wrong or swapped secrets); CORS preflight; per-client rate-limit counting in Redis (no raw IPs, 60s expiry, persistence off); billing end to end (an unpaid account's balance read scans RpcPay on Ethereum, Base and Arbitrum and finds nothing, its key gets 402; the public test account gets credits written into Postgres (a real payment to a public account would be credits for anyone), spends them, reads its balance; no IPs, secrets, keys, view keys or looked-up memos in Postgres; Postgres logging off); the free allowance counts calls and refuses `debug_*`; a Redis outage → 503 + `Retry-After`, then recovery with the lost lease refunded; the ops view only on its own `127.0.0.1` port (the public port 404s `/stats`), counting this test's calls in a completed minute, with no IP, secret, key, account id, memo or URL in it; every app log line is a safe JSON event (startup first, no errors) with no client IP, key, memo or URL in it.
 - **On the server:** `deploy/deploy.sh` swaps in the new `.env`, pulls, restarts, checks `/health` for 30s, and **rolls back** to the previous image and `.env` if unhealthy.
-- **Rollback by hand:** re-run the workflow for an earlier commit (Actions → CI/CD → Run workflow on that branch), or on the server: `IMAGE=<old ref> HOST_PORT=<port> docker compose -p <stack> -f /opt/<stack>/compose.yaml up -d`. Migrations only move forward, so keep schema changes backward-compatible with the previous image.
+- **Rollback by hand:** re-run the workflow for an earlier commit (Actions → CI/CD → Run workflow on that branch), or on the server: `IMAGE=<old ref> HOST_PORT=<port> OPS_HOST_PORT=<port + 100> docker compose -p <stack> -f /opt/<stack>/compose.yaml up -d`. Migrations only move forward, so keep schema changes backward-compatible with the previous image.
 - Workflow logs are public (public repo): nothing in the pipeline prints secrets or container logs.
 
 ## Testing
@@ -302,6 +386,7 @@ docker compose -f deploy/compose.test.yaml down
 - `billing-scanner.test.ts` — scans: unsealing with the presented key, crediting the right account, rationing (per-account gaps, per-IP and daily budgets), fail-closed.
 - `payments-chain.test.ts` — scanning RpcPay `paymentsBatch` over JSON-RPC (gap limit, confirmation by age, decoding, failing chains) and Chainlink ETH/USD at a past time (round search, stalled feeds, phase starts).
 - `log.test.ts` — the operational log: error messages never written, codes and labels filtered, once-per-window errors, hourly counts, the bare 500.
+- `stats.test.ts`, `ops.test.ts` — the ops view: completed buckets only, RPC load per minute and the rest per hour, status classes per minute, labels filtered, responses counted by route template (never the key in the path), latency and in-flight peaks; `GET /stats` shape, the free total read at most once a minute and billing sums once an hour, no account ids.
 - `keccak-calls.test.ts` — Ethereum keccak vectors (view key, memos, sealing; shared with the smoke test and the contract repo) and call counting.
 
 ## Linting

@@ -6,7 +6,8 @@
 #   deploy.sh <stack> <host-port> <image-ref>      (stdin: GHCR read token; omit if the image is public)
 #
 #   stack       zxstim-rpc (production, main) | zxstim-rpc-dev (develop)
-#   host-port   127.0.0.1 port the app is published on (8001 | 8002)
+#   host-port   127.0.0.1 port the app is published on (8001 | 8002); the
+#               ops view goes on host-port + 100 (8101 | 8102), also 127.0.0.1
 #   image-ref   ghcr.io/zxstimlabs/eth-rpc:<commit-sha>
 #
 # The workflow writes the environment's secrets to /opt/<stack>/.env.next
@@ -32,7 +33,7 @@ cd "$dir"
 
 compose() {
   local img=$1; shift
-  IMAGE=$img HOST_PORT=$port docker compose -p "$stack" -f compose.yaml "$@"
+  IMAGE=$img HOST_PORT=$port OPS_HOST_PORT=$((port + 100)) docker compose -p "$stack" -f compose.yaml "$@"
 }
 
 healthy() {

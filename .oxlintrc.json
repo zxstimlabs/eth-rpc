@@ -88,7 +88,7 @@
           {
             "patterns": [
               {
-                "group": ["../account", "../account/**", "**/modules/account", "**/modules/account/**"],
+                "group": ["../account", "../account/**", "**/modules/account", "**/modules/account/**", "../ops", "../ops/**", "**/modules/ops", "**/modules/ops/**"],
                 "message": "Modules don't import each other. Move the shared code to src/lib and import it from there."
               }
             ]
@@ -104,7 +104,7 @@
           {
             "patterns": [
               {
-                "group": ["../rpc", "../rpc/**", "**/modules/rpc", "**/modules/rpc/**"],
+                "group": ["../rpc", "../rpc/**", "**/modules/rpc", "**/modules/rpc/**", "../ops", "../ops/**", "**/modules/ops", "**/modules/ops/**"],
                 "message": "Modules don't import each other. Move the shared code to src/lib and import it from there."
               }
             ]
@@ -125,7 +125,7 @@
             ],
             "patterns": [
               {
-                "group": ["../account", "../account/**", "**/modules/account", "**/modules/account/**"],
+                "group": ["../account", "../account/**", "**/modules/account", "**/modules/account/**", "../ops", "../ops/**", "**/modules/ops", "**/modules/ops/**"],
                 "message": "Modules don't import each other. Move the shared code to src/lib and import it from there."
               }
             ]
@@ -146,8 +146,45 @@
             ],
             "patterns": [
               {
-                "group": ["../rpc", "../rpc/**", "**/modules/rpc", "**/modules/rpc/**"],
+                "group": ["../rpc", "../rpc/**", "**/modules/rpc", "**/modules/rpc/**", "../ops", "../ops/**", "**/modules/ops", "**/modules/ops/**"],
                 "message": "Modules don't import each other. Move the shared code to src/lib and import it from there."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/modules/ops/**"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["../rpc", "../rpc/**", "**/modules/rpc", "**/modules/rpc/**", "../account", "../account/**", "**/modules/account", "**/modules/account/**"],
+                "message": "Modules don't import each other. Move the shared code to src/lib, or have src/index.ts pass it in (see OpsDeps)."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["src/modules/ops/service.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              { "name": "elysia", "message": "Services stay framework-free. Keep Elysia in this module's index.ts (the controller) and pass plain values to the service." },
+              { "name": "@elysiajs/cors", "message": "Services stay framework-free. Keep Elysia plugins in this module's index.ts (the controller)." },
+              { "name": "elysia-rate-limit", "message": "Services stay framework-free. Keep Elysia plugins in this module's index.ts (the controller)." }
+            ],
+            "patterns": [
+              {
+                "group": ["../rpc", "../rpc/**", "**/modules/rpc", "**/modules/rpc/**", "../account", "../account/**", "**/modules/account", "**/modules/account/**"],
+                "message": "Modules don't import each other. Move the shared code to src/lib, or have src/index.ts pass it in (see OpsDeps)."
               }
             ]
           }

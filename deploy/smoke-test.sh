@@ -182,6 +182,25 @@ check "$code $got" "200 0x1" "/rpc/ethereum after recovery"
 read -r code left _ <<<"$(billed sepolia "$call")"
 if [ "$code" = 200 ] && [ "${left:-0}" -ge $((credits - 5)) ]; then pass "billed route after Redis restart: lease refunded ($left left)"; else fail "billed route after Redis restart (HTTP $code, ${left:-none} left; want 200, ≥$((credits - 5)))"; fi
 
+echo "== ops view: on its own localhost-only port, counts only"
+ops=http://127.0.0.1:$((port + 100))
+check "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$base/stats")" 404 "the public port doesn't serve /stats"
+check "$(compose port app 8100)" "127.0.0.1:$((port + 100))" "the ops port is published on the host's 127.0.0.1 only"
+# Only completed minutes are shown: wait (≤75s) for one holding this test's calls.
+stats="" seen=""
+for i in $(seq 1 75); do
+  stats=$(curl -s -m 5 "$ops/stats")
+  printf '%s' "$stats" | grep -q '"rpc.calls.keyless.sepolia":' && { seen=$i; break; }
+  sleep 1
+done
+check "$(printf '%s' "$stats" | grep -o '"schema":[0-9]*')" '"schema":1' "GET /stats answers (schema 1)"
+check "$(printf '%s' "$stats" | grep -o '"health":{[^}]*}')" '"health":{"redis":true,"postgres":true}' "it reports Redis and Postgres up"
+[ -n "$seen" ] && pass "this test's keyless calls show up per chain in a completed minute" || fail "no rpc.calls.keyless.sepolia in a completed minute after 75s"
+accounts=$(printf '%s' "$stats" | grep -o '"accounts":[0-9]*' | cut -d: -f2)
+[ "${accounts:-0}" -ge 2 ] && pass "billing totals count this test's accounts ($accounts)" || fail "billing totals: accounts '${accounts:-none}' (want ≥2)"
+printf '%s' "$stats" | grep -qiE "203\.0\.113|198\.51\.100|${S#0x}|$K|$VIEW|${ACCOUNT#0x}|${U#0x}|$UK|$MEMOS|alchemy|https?:" \
+  && fail "the ops view contains a client IP, secret, key, account id, memo or URL" || pass "no IPs, secrets, keys, account ids, memos or URLs in the ops view"
+
 echo "== privacy: the app log is the safe operational log, and holds nothing about clients"
 applog=$(compose logs --no-color --no-log-prefix app 2>/dev/null)
 check "$(printf '%s\n' "$applog" | head -1)" '{"event":"started","port":8000}' "first line is the startup event"

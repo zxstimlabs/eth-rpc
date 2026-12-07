@@ -29,10 +29,14 @@ RUN bun build --compile --minify-whitespace --minify-syntax --sourcemap --target
       --outfile /out/zxstim-rpc src/index.ts
 
 FROM gcr.io/distroless/base-debian12:nonroot AS runtime
+# The commit this image was built from, shown by the ops view (GET /stats).
+ARG REVISION=""
+ENV REVISION=${REVISION}
 COPY --from=build /out/zxstim-rpc /zxstim-rpc
 # Applied by the app at startup (src/db/index.ts → migrateDb).
 COPY --from=build /app/drizzle /app/drizzle
 ENV MIGRATIONS_DIR=/app/drizzle
 USER nonroot
-EXPOSE 8000
+# 8000: the public app (behind nginx). 8100: the ops view, never public.
+EXPOSE 8000 8100
 ENTRYPOINT ["/zxstim-rpc"]
